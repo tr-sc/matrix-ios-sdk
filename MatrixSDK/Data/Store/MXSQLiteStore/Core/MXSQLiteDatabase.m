@@ -707,6 +707,17 @@ typedef NS_ENUM(NSInteger, MXSQLiteRole)
     });
 }
 
+- (void)afterPendingWrites:(void (^)(NSError *))completion
+{
+    dispatch_async(self.writerQueue, ^{
+        NSError *error;
+        [self withWriter:^BOOL(MXSQLiteConnection *connection, NSError **writeError) {
+            return YES;
+        } error:&error];
+        completion(error);
+    });
+}
+
 - (BOOL)writeSync:(MXSQLiteWriteBody NS_NOESCAPE)body error:(NSError **)error
 {
     NSAssert(!self.isOnWriterQueue, @"[MXSQLiteDatabase] writeSync on the writer queue would deadlock");

@@ -372,4 +372,60 @@ final class MXSQLiteLegacyImportTests: XCTestCase {
         XCTAssertEqual(url.lastPathComponent, "@me:example.org")
         XCTAssertEqual(url.deletingLastPathComponent().lastPathComponent, "MXFileStore")
     }
+
+    func testOpeningWithPositionIsolatesCorruptArchivesWithAndWithoutPreload() throws {
+        let userId = "@rollback-\(UUID().uuidString):example.org"
+        let credentials = MXCredentials(homeServer: "https://example.org", userId: userId, accessToken: "token")
+        let positionKey = MXSlidingSyncPersistenceKey(credentials)
+        let fileStoreURL = MXSQLiteLegacyImport.fileStoreURL(forUserId: userId)
+        defer {
+            UserDefaults.standard.removeObject(forKey: positionKey)
+            try? FileManager.default.removeItem(at: fileStoreURL)
+            MXFileStore.setPreloadOptions(.roomAccountData)
+        }
+
+        let damagedRoom = "!damaged:example.org"
+        harness.store.storePartialAttributedTextMessage(forRoom: roomA, partialAttributedTextMessage: NSAttributedString(string: "keep"))
+        harness.store.storeOutgoingMessage(forRoom: roomA, outgoingMessage: echo("~keep", roomId: roomA))
+        harness.commit()
+        try MXSQLiteLegacyImport.exportLocalOnlyData(from: harness.store, toFileStoreAt: fileStoreURL, credentials: credentials)
+        UserDefaults.standard.set(["position": "saved-pos"], forKey: positionKey)
+
+        let manager = FileManager.default
+        let roomURL = fileStoreURL.appendingPathComponent("rooms/\(damagedRoom)", isDirectory: true)
+        try manager.createDirectory(at: roomURL, withIntermediateDirectories: false)
+        let messagesURL = roomURL.appendingPathComponent("messages")
+        let outgoingURL = roomURL.appendingPathComponent("outgoingMessages")
+        let quarantineURL = fileStoreURL.appendingPathComponent("corruptArchives/\(damagedRoom)", isDirectory: true)
+        let badMessages = Data("invalid messages archive".utf8)
+        let badOutgoing = try NSKeyedArchiver.archivedData(withRootObject: InvalidOutgoingMessagesArchive(), requiringSecureCoding: false)
+
+        for preload in [false, true] {
+            MXFileStore.setPreloadOptions(preload ? [.roomMessages, .roomAccountData] : .roomAccountData)
+            try badMessages.write(to: messagesURL)
+            try badOutgoing.write(to: outgoingURL)
+
+            let store = MXFileStore(credentials: credentials)
+            let opened = expectation(description: "open with saved sync position")
+            store.open(with: credentials, onComplete: { opened.fulfill() }, failure: { error in
+                XCTFail("Store failed to open: \(String(describing: error))")
+                opened.fulfill()
+            })
+            wait(for: [opened], timeout: 10)
+            XCTAssertEqual(manager.fileExists(atPath: messagesURL.path), !preload)
+            XCTAssertNil(store.partialAttributedTextMessage(ofRoom: damagedRoom))
+            XCTAssertTrue(store.outgoingMessages(inRoom: damagedRoom)?.isEmpty == true)
+            XCTAssertFalse(manager.fileExists(atPath: messagesURL.path))
+            XCTAssertFalse(manager.fileExists(atPath: outgoingURL.path))
+            XCTAssertEqual(store.partialAttributedTextMessage(ofRoom: roomA)?.string, "keep")
+            XCTAssertEqual(store.outgoingMessages(inRoom: roomA)?.compactMap(\.eventId), ["~keep"])
+            XCTAssertTrue(MXSlidingSyncHasPersistedPosition(credentials))
+            store.close()
+        }
+
+        let archives = try manager.contentsOfDirectory(at: quarantineURL, includingPropertiesForKeys: nil)
+        let contents = try archives.map { try Data(contentsOf: $0) }
+        XCTAssertEqual(contents.filter { $0 == badMessages }.count, 2)
+        XCTAssertEqual(contents.filter { $0 == badOutgoing }.count, 2)
+    }
 }

@@ -38,6 +38,9 @@ NSInteger const MXSQLiteExtensionBusyTimeoutMilliseconds = 1000;
 @interface MXSQLiteStore ()
 {
     os_unfair_lock _pendingLock;
+    os_unfair_lock _commitLock;
+    NSUInteger _writeFailureCount;
+    NSError *_lastWriteError;
 }
 @property (nonatomic, readonly) id<MXSQLiteKeyProviding> keyProvider;
 @property (nonatomic, readonly) NSURL *rootDirectory;
@@ -151,6 +154,7 @@ NSInteger const MXSQLiteExtensionBusyTimeoutMilliseconds = 1000;
         _rootDirectory = rootDirectory ?: MXSQLiteStore.defaultRootDirectory;
         _readOnly = readOnly;
         _pendingLock = OS_UNFAIR_LOCK_INIT;
+        _commitLock = OS_UNFAIR_LOCK_INIT;
         _pendingRoomDeletions = [NSMutableOrderedSet orderedSet];
         _openQueue = dispatch_queue_create("org.matrix.sdk.sqlite.open", DISPATCH_QUEUE_SERIAL);
 
@@ -580,32 +584,38 @@ NSInteger const MXSQLiteExtensionBusyTimeoutMilliseconds = 1000;
     return YES;
 }
 
-- (void)finishParts:(NSArray<NSArray *> *)parts deletions:(NSArray<NSString *> *)deletions committed:(BOOL)committed
+- (void)finishParts:(NSArray<NSArray *> *)parts deletions:(NSArray<NSString *> *)deletions error:(NSError *)error
 {
+    os_unfair_lock_lock(&_commitLock);
     for (NSArray *part in parts)
     {
         id<MXSQLiteStoreComponent> component = part[0];
         if ([component respondsToSelector:@selector(didFinishPendingWrites:)])
         {
-            [component didFinishPendingWrites:committed];
+            [component didFinishPendingWrites:error == nil];
         }
     }
-    if (!committed)
+    if (error)
     {
         // rid, выданные откатившейся транзакцией, в базе не появились.
         [self.rooms reset];
         [self restorePendingRoomDeletions:deletions];
+        _writeFailureCount++;
+        _lastWriteError = error;
     }
+    os_unfair_lock_unlock(&_commitLock);
 }
 
 - (void)commitWithCompletion:(void (^)(void))completion
 {
     MXSQLiteDatabase *database = self.context.database;
     BOOL writable = database && self.canWrite;
+    os_unfair_lock_lock(&_commitLock);
     NSArray<NSArray *> *parts = writable ? [self takePendingWrites] : @[];
     NSArray<NSString *> *deletions = writable ? [self takePendingRoomDeletions] : @[];
     if (!parts.count && !deletions.count)
     {
+        os_unfair_lock_unlock(&_commitLock);
         if (completion)
         {
             dispatch_async(dispatch_get_main_queue(), completion);
@@ -627,7 +637,7 @@ NSInteger const MXSQLiteExtensionBusyTimeoutMilliseconds = 1000;
 
     [database write:body completion:^(NSError *error) {
         double milliseconds = (CFAbsoluteTimeGetCurrent() - start) * 1000;
-        [self finishParts:parts deletions:deletions committed:error == nil];
+        [self finishParts:parts deletions:deletions error:error];
         if (error)
         {
             MXLogErrorDetails(@"[MXSQLiteStore] commit failed", @{@"error": error});
@@ -650,6 +660,7 @@ NSInteger const MXSQLiteExtensionBusyTimeoutMilliseconds = 1000;
             }
         });
     }];
+    os_unfair_lock_unlock(&_commitLock);
 }
 
 /// Пишет ли `commit` / `flush`: у NSE — только внутри `insertPushEvent:`.
@@ -679,26 +690,44 @@ NSInteger const MXSQLiteExtensionBusyTimeoutMilliseconds = 1000;
                                                  userInfo:@{NSLocalizedDescriptionKey: reason}];
         return NO;
     }
+    dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+    __block NSError *flushError;
+    os_unfair_lock_lock(&_commitLock);
     NSArray<NSArray *> *parts = [self takePendingWrites];
     NSArray<NSString *> *deletions = [self takePendingRoomDeletions];
-    if (!parts.count && !deletions.count)
-    {
-        return YES;
-    }
-    MXSQLiteCommitContext *commit = [MXSQLiteCommitContext new];
-    NSMutableDictionary *revisions = [NSMutableDictionary dictionary];
-    NSError *error;
-    BOOL ok = [database writeSync:[self transactionBodyWithParts:parts deletions:deletions commit:commit revisions:revisions] error:&error];
-    [self finishParts:parts deletions:deletions committed:ok];
-    if (!ok)
-    {
-        MXLogErrorDetails(@"[MXSQLiteStore] flush failed", @{@"error": error ?: NSNull.null});
-        if (outError)
+    BOOL hasWrites = parts.count || deletions.count;
+    // Партия и запрос на запись попадают в очередь под одним замком. Ошибки, возникшие позже,
+    // могут вернуть в накладку данные, которых ещё нет в партии flush.
+    NSUInteger failureCount = _writeFailureCount;
+    void (^completion)(NSError *) = ^(NSError *error) {
+        if (hasWrites)
         {
-            *outError = error;
+            [self finishParts:parts deletions:deletions error:error];
         }
+        os_unfair_lock_lock(&self->_commitLock);
+        flushError = error ?: (self->_writeFailureCount != failureCount ? self->_lastWriteError : nil);
+        os_unfair_lock_unlock(&self->_commitLock);
+        dispatch_semaphore_signal(finished);
+    };
+    if (hasWrites)
+    {
+        MXSQLiteCommitContext *commit = [MXSQLiteCommitContext new];
+        NSMutableDictionary *revisions = [NSMutableDictionary dictionary];
+        [database write:[self transactionBodyWithParts:parts deletions:deletions commit:commit revisions:revisions] completion:completion];
     }
-    return ok;
+    else
+    {
+        [database afterPendingWrites:completion];
+    }
+    os_unfair_lock_unlock(&_commitLock);
+    dispatch_semaphore_wait(finished, DISPATCH_TIME_FOREVER);
+    if (flushError)
+    {
+        MXLogErrorDetails(@"[MXSQLiteStore] flush failed", @{@"error": flushError});
+        if (outError) *outError = flushError;
+        return NO;
+    }
+    return YES;
 }
 
 #pragma mark - Push event (NSE)

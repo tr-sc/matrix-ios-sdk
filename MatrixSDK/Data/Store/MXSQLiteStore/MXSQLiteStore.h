@@ -92,10 +92,10 @@ FOUNDATION_EXPORT NSInteger const MXSQLiteExtensionBusyTimeoutMilliseconds;
 /// nil до открытия и после `close` / `deleteAllData`.
 @property (nonatomic, readonly, nullable) MXSQLiteDatabase *database;
 
-/// Синхронно записать накладку (уход в фон, `close`). С main допустимо: пишет только накопленное.
+/// Дождаться записей в очереди и синхронно записать накладку (уход в фон, `close`).
 - (void)flush;
 
-/// Возвращает YES после записи или если писать нечего. Закрытый стор, запрет записи и вызов с очереди писателя возвращают ошибку.
+/// Дожидается поставленных в очередь транзакций и записывает накладку. Ошибка записи, запрет записи и вызов с очереди писателя возвращают NO.
 - (BOOL)flushWithError:(NSError * _Nullable * _Nullable)error;
 
 /// Накладки всех компонентов — одной транзакцией на очереди писателя; затем `MXStoreDidCommitNotification`.

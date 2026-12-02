@@ -152,6 +152,9 @@ typedef BOOL (^MXSQLiteWriteBody)(MXSQLiteConnection *connection, NSError **erro
  */
 - (void)write:(MXSQLiteWriteBody)body completion:(nullable void (^)(NSError * _Nullable error))completion;
 
+/// Дождаться поставленных в очередь записей. Блок выполняется на очереди писателя без транзакции.
+- (void)afterPendingWrites:(void (^)(NSError * _Nullable error))completion;
+
 /// То же синхронно. Нельзя звать с очереди писателя (assert) — используйте соединение, которое уже есть.
 - (BOOL)writeSync:(MXSQLiteWriteBody NS_NOESCAPE)body error:(NSError **)error;
 

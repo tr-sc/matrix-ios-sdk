@@ -171,6 +171,60 @@ final class MXSQLiteSessionStoreTests: XCTestCase {
         XCTAssertThrowsError(try reader.flushWithError())
     }
 
+    func testFlushWaitsForQueuedCommit() throws {
+        try assertFlushWaitsForQueuedCommit(rejectingWrite: false)
+    }
+
+    func testFlushReportsQueuedCommitFailureAndCanRetry() throws {
+        try assertFlushWaitsForQueuedCommit(rejectingWrite: true)
+    }
+
+    private func assertFlushWaitsForQueuedCommit(rejectingWrite: Bool) throws {
+        let store = makeStore()
+        try open(store)
+        defer { store.close() }
+        let database = try XCTUnwrap(store.database)
+        if rejectingWrite {
+            try database.exec("CREATE TRIGGER reject_draft BEFORE UPDATE OF draft ON room BEGIN SELECT RAISE(ABORT, 'rejected draft'); END")
+        }
+
+        let writerBlocked = expectation(description: "writer is blocked")
+        let releaseWriter = DispatchSemaphore(value: 0)
+        database.write({ _, _ in
+            writerBlocked.fulfill()
+            return releaseWriter.wait(timeout: .now() + 10) == .success
+        }, completion: nil)
+        wait(for: [writerBlocked], timeout: 5)
+        store.storePartialAttributedTextMessage(forRoom: roomA, partialAttributedTextMessage: NSAttributedString(string: "queued"))
+        store.commit()
+
+        let flushStarted = expectation(description: "flush started")
+        let flushFinished = DispatchSemaphore(value: 0)
+        let flushChecked = expectation(description: "flush result checked")
+        DispatchQueue.global(qos: .userInitiated).async {
+            flushStarted.fulfill()
+            do {
+                try store.flushWithError()
+                XCTAssertFalse(rejectingWrite, "Flush must report the queued transaction's failure")
+            } catch {
+                XCTAssertTrue(rejectingWrite, "Unexpected flush error: \(error)")
+            }
+            flushFinished.signal()
+            flushChecked.fulfill()
+        }
+        wait(for: [flushStarted], timeout: 5)
+        XCTAssertEqual(flushFinished.wait(timeout: .now() + .milliseconds(150)), .timedOut)
+        releaseWriter.signal()
+        wait(for: [flushChecked], timeout: 5)
+
+        if rejectingWrite {
+            XCTAssertEqual(count(store, "SELECT COUNT(*) FROM room WHERE draft IS NOT NULL"), 0)
+            try database.exec("DROP TRIGGER reject_draft")
+            try store.flushWithError()
+        }
+        XCTAssertEqual(count(store, "SELECT COUNT(*) FROM room WHERE draft IS NOT NULL"), 1)
+    }
+
     func testDeactivationRejectsDestinationsInsideTheDatabaseDirectory() throws {
         let store = makeStore()
         try open(store)
