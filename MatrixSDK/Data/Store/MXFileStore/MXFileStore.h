@@ -176,13 +176,9 @@ typedef NS_OPTIONS(NSInteger, MXFileStorePreloadOptions)
 /**
  Load metadata for the store. Sets eventStreamToken.
 
- @param enableClearData flag to enable clearing data in case of eventStreamToken is missing.
+ @param enableClearData Разрешает очистку при отсутствии или повреждении метаданных.
  */
 - (void)loadMetaData:(BOOL)enableClearData;
-
-/// Mark a local-only rollback export as protected by a committed Sliding Sync checkpoint.
-/// Call only after the sync response has been committed to the store.
-- (void)markLocalDataCheckpointed;
 
 /**
  Get the room store for a given room.

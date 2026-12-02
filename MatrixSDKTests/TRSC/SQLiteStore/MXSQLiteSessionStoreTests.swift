@@ -151,6 +151,31 @@ final class MXSQLiteSessionStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
     }
 
+    func testDeactivationRejectsDestinationsInsideTheDatabaseDirectory() throws {
+        let store = makeStore()
+        try open(store)
+        store.storePartialAttributedTextMessage(forRoom: roomA, partialAttributedTextMessage: NSAttributedString(string: "draft"))
+        store.close()
+
+        let databaseDirectory = MXSQLiteStore.databaseURL(forUserId: userId, rootDirectory: sandbox.directory).deletingLastPathComponent()
+        let alias = sandbox.directory.appendingPathComponent("database-alias", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: databaseDirectory)
+        for destination in [databaseDirectory, databaseDirectory.appendingPathComponent("nested/export"),
+                            alias.appendingPathComponent("nested/export")] {
+            XCTAssertThrowsError(try MXSQLiteSessionStore.deactivate(for: credentials, rootDirectory: sandbox.directory,
+                                                                      keyProvider: sandbox.keys, legacyFileStoreURL: destination)) { error in
+                XCTAssertEqual((error as NSError).code, MXSQLiteDeactivationError.Code.exportFailed.rawValue)
+            }
+        }
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: databaseDirectory.appendingPathComponent("rooms").path))
+        XCTAssertTrue(MXSQLiteStore.hasDatabase(forUserId: userId, rootDirectory: sandbox.directory))
+        let reopened = makeStore()
+        try open(reopened)
+        XCTAssertEqual(reopened.partialAttributedTextMessage(ofRoom: roomA)?.string, "draft")
+        reopened.close()
+    }
+
     func testUnreadableSQLiteDataKeepsDatabaseAndKey() throws {
         let store = makeStore()
         try open(store)

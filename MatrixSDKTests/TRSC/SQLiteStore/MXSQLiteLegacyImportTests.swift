@@ -6,6 +6,14 @@
 import MatrixSDK
 import XCTest
 
+private final class InvalidOutgoingMessagesArchive: MXFileRoomOutgoingMessagesStore {
+    override func encode(with coder: NSCoder) {
+        coder.encode(NSNumber(value: 42), forKey: "outgoingMessages")
+    }
+
+    override var classForKeyedArchiver: AnyClass? { MXFileRoomOutgoingMessagesStore.self }
+}
+
 /// Перенос черновиков и неотправленных из папки MXFileStore в новую базу при переключении (решение владельца).
 final class MXSQLiteLegacyImportTests: XCTestCase {
     private var harness: MXSQLiteStoreHarness!
@@ -221,6 +229,19 @@ final class MXSQLiteLegacyImportTests: XCTestCase {
         XCTAssertEqual(harness.store.partialAttributedTextMessage(ofRoom: roomA)?.string, "keep in SQLite")
     }
 
+    func testRollbackExportRejectsNonArrayOutgoingMessages() throws {
+        let archive = try NSKeyedArchiver.archivedData(withRootObject: InvalidOutgoingMessagesArchive(), requiringSecureCoding: false)
+        let archiveURL = try roomFolder(roomA).appendingPathComponent("outgoingMessages")
+        try archive.write(to: archiveURL)
+
+        XCTAssertThrowsError(try MXSQLiteLegacyImport.exportLocalOnlyData(from: harness.store, toFileStoreAt: legacy,
+                                                                          credentials: harness.credentials)) { error in
+            XCTAssertEqual((error as NSError).domain, "MXFileStoreLocalDataError")
+            XCTAssertEqual(error.localizedDescription, "Invalid message collection in MXFileStore outgoing archive")
+        }
+        XCTAssertEqual(try Data(contentsOf: archiveURL), archive)
+    }
+
     func testRollbackRefusesUnfinishedLegacyBackupWithoutDeletingEitherCopy() throws {
         let backup = legacy.appendingPathComponent("backup/sync-token", isDirectory: true)
         try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
@@ -231,9 +252,11 @@ final class MXSQLiteLegacyImportTests: XCTestCase {
         XCTAssertEqual(harness.store.partialAttributedTextMessage(ofRoom: roomA)?.string, "keep both copies")
     }
 
-    func testRollbackMetadataPreventsMXFileStoreStartupFromDeletingExportedDraft() throws {
+    func testRollbackClearsSQLitePositionAndKeepsLocalDataAcrossSlidingSyncReset() throws {
         let userId = "@rollback-\(UUID().uuidString):example.org"
         let credentials = MXCredentials(homeServer: "https://example.org", userId: userId, accessToken: "token")
+        let positionKey = MXSlidingSyncPersistenceKey(credentials)
+        defer { UserDefaults.standard.removeObject(forKey: positionKey) }
         let fileStoreURL = MXSQLiteLegacyImport.fileStoreURL(forUserId: userId)
         try? FileManager.default.removeItem(at: fileStoreURL)
         defer { try? FileManager.default.removeItem(at: fileStoreURL) }
@@ -243,33 +266,61 @@ final class MXSQLiteLegacyImportTests: XCTestCase {
         let sqlite = MXSQLiteStore(keyProvider: sandbox.keys, rootDirectory: sandbox.directory, readOnly: false)
         try sqlite.openSynchronously(with: credentials)
         sqlite.storePartialAttributedTextMessage(forRoom: roomA, partialAttributedTextMessage: NSAttributedString(string: "survives startup"))
-        sqlite.storeOutgoingMessage(forRoom: roomA, outgoingMessage: echo("~rollback", roomId: roomA))
+        sqlite.storeOutgoingMessage(forRoom: roomB, outgoingMessage: echo("~rollback", roomId: roomB))
         sqlite.close()
+        UserDefaults.standard.set(["position": "sqlite-pos", "toDevicePosition": "sqlite-device-pos"], forKey: positionKey)
         XCTAssertNoThrow(try MXSQLiteSessionStore.deactivate(for: credentials, rootDirectory: sandbox.directory,
                                                              keyProvider: sandbox.keys, legacyFileStoreURL: fileStoreURL))
+        XCTAssertNil(UserDefaults.standard.object(forKey: positionKey))
+
         let draftFile = fileStoreURL.appendingPathComponent("rooms/\(roomA)/messages")
+        let outgoingRoomMessages = fileStoreURL.appendingPathComponent("rooms/\(roomB)/messages")
         XCTAssertTrue(FileManager.default.fileExists(atPath: draftFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outgoingRoomMessages.path))
         XCTAssertNotNil(NSKeyedUnarchiver.unarchiveObject(withFile: fileStoreURL.appendingPathComponent("MXFileStore").path))
 
-        let fileStore = MXFileStore(credentials: credentials)
-        let open = expectation(description: "MXFileStore opens without deleting rollback export")
-        fileStore.open(with: credentials, onComplete: { open.fulfill() }, failure: { error in
-            XCTFail("MXFileStore open failed: \(error)")
-            open.fulfill()
-        })
-        wait(for: [open], timeout: 10)
-        XCTAssertNil(fileStore.eventStreamToken, "rollback metadata must not invent a classic /sync token")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: draftFile.path), "MXFileStore startup must retain the exported draft archive")
+        MXFileStore.setPreloadOptions([.roomMessages, .roomAccountData])
+        defer { MXFileStore.setPreloadOptions(.roomAccountData) }
+        func openFileStore() -> MXFileStore {
+            let store = MXFileStore(credentials: credentials)
+            let open = expectation(description: "MXFileStore opens")
+            store.open(with: credentials, onComplete: { open.fulfill() }, failure: { error in
+                XCTFail("MXFileStore open failed: \(error)")
+                open.fulfill()
+            })
+            wait(for: [open], timeout: 10)
+            return store
+        }
+
+        let fileStore = openFileStore()
+        XCTAssertNil(fileStore.eventStreamToken)
         XCTAssertEqual(fileStore.partialAttributedTextMessage(ofRoom: roomA)?.string, "survives startup")
-        XCTAssertEqual(fileStore.outgoingMessages(inRoom: roomA)?.compactMap(\.eventId), ["~rollback"])
+        XCTAssertEqual(fileStore.outgoingMessages(inRoom: roomB)?.compactMap(\.eventId), ["~rollback"])
+        let cachedEvent = MXSQLiteStoreHarness.message(eventId: "$cached", roomId: roomA)
+        fileStore.storeEvent(forRoom: roomA, event: cachedEvent, direction: .forwards)
+        fileStore.storePaginationToken(ofRoom: roomA, andToken: "cached-pagination")
+        fileStore.commit()
+        fileStore.close()
+        UserDefaults.standard.set(["position": "file-store-pos"], forKey: positionKey)
+
+        // Старый экспорт мог не записать messages для комнаты с исходящими.
+        try FileManager.default.removeItem(at: outgoingRoomMessages)
+        let checkpointed = openFileStore()
+        XCTAssertNotNil(checkpointed.event(withEventId: "$cached", inRoom: roomA))
+        XCTAssertEqual(checkpointed.outgoingMessages(inRoom: roomB)?.compactMap(\.eventId), ["~rollback"])
+        checkpointed.close()
+
+        // M_UNKNOWN_POS сбрасывает позицию до ответа на повторный запрос.
+        UserDefaults.standard.removeObject(forKey: positionKey)
+        let reopened = openFileStore()
+        XCTAssertNil(reopened.event(withEventId: "$cached", inRoom: roomA))
+        XCTAssertNil(reopened.paginationToken(ofRoom: roomA))
+        XCTAssertEqual(reopened.partialAttributedTextMessage(ofRoom: roomA)?.string, "survives startup")
+        XCTAssertEqual(reopened.outgoingMessages(inRoom: roomB)?.compactMap(\.eventId), ["~rollback"])
+        reopened.close()
+
         XCTAssertEqual(try fileStoreURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
         XCTAssertFalse(MXSQLiteStore.hasDatabase(forUserId: userId, rootDirectory: sandbox.directory))
-
-        let metadata = try XCTUnwrap(fileStore.value(forKey: "metaData") as? NSObject)
-        XCTAssertEqual((metadata.value(forKey: "preserveLocalDataWithoutSyncToken") as? NSNumber)?.boolValue, true)
-        fileStore.markLocalDataCheckpointed()
-        XCTAssertEqual((metadata.value(forKey: "preserveLocalDataWithoutSyncToken") as? NSNumber)?.boolValue, false,
-                       "the one-time rollback exception must end after a committed sync checkpoint")
     }
 
     func testDefaultFolderIsTheFileStoreLayout() {

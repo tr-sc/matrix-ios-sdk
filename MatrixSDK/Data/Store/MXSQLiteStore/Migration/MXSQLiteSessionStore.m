@@ -9,6 +9,7 @@
 #import "MXLog.h"
 #import "MXSQLiteLegacyImport.h"
 #import "MXSQLiteDatabase.h"
+#import "MXSlidingSync.h"
 #import "MatrixSDKSwiftHeader.h"
 
 static NSString *const kOpenFailureKeyPrefix = @"MXSQLiteSessionStore.openFailed.";
@@ -20,6 +21,36 @@ static NSError *MXSQLiteDeactivationFailure(MXSQLiteDeactivationError code, NSSt
     NSMutableDictionary *details = [@{NSLocalizedDescriptionKey: message} mutableCopy];
     if (underlying) details[NSUnderlyingErrorKey] = underlying;
     return [NSError errorWithDomain:MXSQLiteDeactivationErrorDomain code:code userInfo:details];
+}
+
+static BOOL MXSQLiteRollbackDestinationIsSafe(NSURL *destination, NSURL *databaseDirectory, NSError **outError)
+{
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSURL *directory = databaseDirectory.URLByResolvingSymlinksInPath;
+    // Каталога выгрузки может ещё не быть. Проверяем ближайшего существующего предка.
+    for (NSURL *ancestor = destination; ancestor.path.length; ancestor = ancestor.URLByDeletingLastPathComponent)
+    {
+        NSURLRelationship relationship;
+        NSError *error;
+        if ([manager getRelationship:&relationship ofDirectoryAtURL:directory
+                          toItemAtURL:ancestor.URLByResolvingSymlinksInPath error:&error])
+        {
+            if (relationship == NSURLRelationshipOther) return YES;
+            if (outError) *outError = MXSQLiteDeactivationFailure(MXSQLiteDeactivationErrorExportFailed,
+                                                                  @"Rollback destination is inside the SQLite account directory", nil);
+            return NO;
+        }
+        if (![error.domain isEqualToString:NSCocoaErrorDomain] || error.code != NSFileReadNoSuchFileError)
+        {
+            if (outError) *outError = MXSQLiteDeactivationFailure(MXSQLiteDeactivationErrorExportFailed,
+                                                                  @"Cannot validate the rollback destination", error);
+            return NO;
+        }
+        if ([ancestor.path isEqualToString:@"/"]) break;
+    }
+    if (outError) *outError = MXSQLiteDeactivationFailure(MXSQLiteDeactivationErrorExportFailed,
+                                                          @"Cannot validate the rollback destination", nil);
+    return NO;
 }
 
 @interface MXSQLiteSessionStore ()
@@ -94,6 +125,9 @@ static NSError *MXSQLiteDeactivationFailure(MXSQLiteDeactivationError code, NSSt
         if (outError) *outError = MXSQLiteDeactivationFailure(MXSQLiteDeactivationErrorUnreadable, @"Cannot locate SQLite for rollback", error);
         return NO;
     }
+    NSURL *databaseDirectory = databaseURL.URLByDeletingLastPathComponent;
+    NSURL *legacy = legacyFileStoreURL ?: [MXSQLiteLegacyImport fileStoreURLForUserId:userId];
+    if (!MXSQLiteRollbackDestinationIsSafe(legacy, databaseDirectory, outError)) return NO;
 
     // Читаем базу без записи. Обычный писатель может пересоздать повреждённую базу.
     MXSQLiteStore *store = [[MXSQLiteStore alloc] initWithKeyProvider:keyProvider rootDirectory:rootDirectory readOnly:YES];
@@ -103,7 +137,6 @@ static NSError *MXSQLiteDeactivationFailure(MXSQLiteDeactivationError code, NSSt
         if (outError) *outError = MXSQLiteDeactivationFailure(MXSQLiteDeactivationErrorUnreadable, @"Cannot open SQLite for rollback", error);
         return NO;
     }
-    NSURL *legacy = legacyFileStoreURL ?: [MXSQLiteLegacyImport fileStoreURLForUserId:userId];
     if (![MXSQLiteLegacyImport exportLocalOnlyDataFromStore:store toFileStoreAtURL:legacy credentials:credentials error:&error])
     {
         [store close];
@@ -115,14 +148,16 @@ static NSError *MXSQLiteDeactivationFailure(MXSQLiteDeactivationError code, NSSt
     }
     [store close];
 
+    // Эта позиция относится к SQLite. Сбрасываем её до удаления базы.
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:MXSlidingSyncPersistenceKey(credentials)];
     MXLogDebug(@"[MXSQLiteSessionStore] deactivate: back to MXFileStore with a clean sync");
-    if (![manager removeItemAtURL:databaseURL.URLByDeletingLastPathComponent error:&error])
+    if (![manager removeItemAtURL:databaseDirectory error:&error])
     {
         if (outError) *outError = MXSQLiteDeactivationFailure(MXSQLiteDeactivationErrorCleanupFailed, @"Cannot remove SQLite after rollback export", error);
         return NO;
     }
     [keyProvider removeKeyMaterialForIdentifier:[MXSQLiteStore keyIdentifierForUserId:userId]];
-    // Сводки общие (CoreData): без их сброса MXFileStore восстановил бы позицию Sliding Sync новой базы.
+    // Удаляем сводки CoreData перед начальным синком MXFileStore.
     [[[MXCoreDataRoomSummaryStore alloc] initWithCredentials:credentials] removeAllSummaries];
     [self clearDatabaseOpenFailureForUserId:userId];
     return YES;

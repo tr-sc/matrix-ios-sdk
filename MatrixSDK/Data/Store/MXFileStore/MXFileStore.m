@@ -56,6 +56,8 @@ static NSString *const kMXFileStoreRoomThreadedReadReceiptsFile = @"threadedRead
 
 static NSUInteger preloadOptions;
 
+static BOOL MXFileStoreWriteLocalArchive(id object, NSURL *url, NSError **error);
+
 @interface MXFileStore ()
 {
     // Meta data about the store. It is defined only if the passed MXCredentials contains all information.
@@ -250,6 +252,20 @@ static NSUInteger preloadOptions;
                 }
 
                 [self deleteAllData];
+            }
+
+            // Без позиции синка сервер пришлёт начальный снимок. Сохраняем локальные изменения.
+            if (self->metaData && !self.eventStreamToken.length && !MXSlidingSyncHasPersistedPosition(self->credentials))
+            {
+                NSError *error;
+                if (![self clearSyncCachePreservingLocalDataWithError:&error])
+                {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [backgroundTask stop];
+                        if (failure) failure(error);
+                    });
+                    return;
+                }
             }
 
             // If metaData is still defined, we can load rooms data
@@ -721,21 +737,7 @@ static NSUInteger preloadOptions;
     if (metaData)
     {
         metaData.eventStreamToken = eventStreamToken;
-        if (eventStreamToken.length)
-        {
-            metaData.preserveLocalDataWithoutSyncToken = NO;
-        }
         metaDataHasChanged = YES;
-    }
-}
-
-- (void)markLocalDataCheckpointed
-{
-    if (metaData && metaData.preserveLocalDataWithoutSyncToken)
-    {
-        metaData.preserveLocalDataWithoutSyncToken = NO;
-        metaDataHasChanged = YES;
-        [self saveMetaData];
     }
 }
 
@@ -1668,6 +1670,15 @@ static NSUInteger preloadOptions;
             MXLogDebug(@"[MXFileStore] Warning: MXFileRoomStore file for room %@ has been corrupted. Exception: %@", roomId, exception);
         }
 
+        if (!roomStore && ![[NSFileManager defaultManager] fileExistsAtPath:roomFile])
+        {
+            NSURL *roomURL = [NSURL fileURLWithPath:[self folderForRoom:roomId forBackup:NO] isDirectory:YES];
+            if ([MXFileStore localOutgoingMessagesInRoomAtURL:roomURL error:nil].count)
+            {
+                roomStore = [MXFileRoomStore new];
+            }
+        }
+
         if (roomStore)
         {
             //MXLogDebug(@"   - %@: %@", roomId, roomStore);
@@ -2019,27 +2030,70 @@ static NSUInteger preloadOptions;
         [super setEventStreamToken:metaData.eventStreamToken];
         backupEventStreamToken = self.eventStreamToken;
     }
-    else if (metaData && metaData.preserveLocalDataWithoutSyncToken)
+    else if (!metaData)
     {
-        MXLogDebug(@"[MXFileStore] loadMetaData: preserving locally exported data until the first /sync checkpoint");
-    }
-    else if (metaData && MXSlidingSyncHasPersistedPosition(credentials))
-    {
-        // Sliding Sync intentionally never writes a classic /sync token.
-        // MXSession persists this account/device checkpoint only after the
-        // timeline store commit. Its absence from legacy metadata is valid.
-        // Do not copy the position into eventStreamToken: /sync cannot use it.
-        MXLogDebug(@"[MXFileStore] loadMetaData: retaining Sliding Sync store (committed position present)");
-    }
-    else
-    {
-        MXLogDebug(@"[MXFileStore] loadMetaData: sync checkpoint missing or invalid metadata; clear=%@", enableClearData ? @"YES" : @"NO");
+        MXLogDebug(@"[MXFileStore] loadMetaData: missing or invalid metadata; clear=%@", enableClearData ? @"YES" : @"NO");
         [self logFiles];
         if (enableClearData)
         {
             [self deleteAllData];
         }
     }
+}
+
+- (BOOL)clearSyncCachePreservingLocalDataWithError:(NSError **)error
+{
+    NSFileManager *manager = NSFileManager.defaultManager;
+    for (NSString *path in @[storeUsersPath, storeGroupsPath, [self unreadRoomsFile],
+                             [self unreadFileForRoomsForBackup:NO], [self filtersFileForBackup:NO]])
+    {
+        if ([manager fileExistsAtPath:path] && ![manager removeItemAtPath:path error:error]) return NO;
+    }
+    if (![manager createDirectoryExcludedFromBackupAtPath:storeUsersPath error:error]
+        || ![manager createDirectoryExcludedFromBackupAtPath:storeGroupsPath error:error]) return NO;
+
+    NSURL *storeURL = [NSURL fileURLWithPath:storePath isDirectory:YES];
+    NSArray<NSURL *> *roomURLs = [MXFileStore localDataRoomDirectoriesAtURL:storeURL error:error];
+    if (!roomURLs) return NO;
+    for (NSURL *roomURL in roomURLs)
+    {
+        NSError *readError;
+        NSAttributedString *draft = [MXFileStore localDraftInRoomAtURL:roomURL error:&readError];
+        NSArray<MXEvent *> *outgoing = readError ? nil : [MXFileStore localOutgoingMessagesInRoomAtURL:roomURL error:&readError];
+        if (readError)
+        {
+            if (error) *error = readError;
+            return NO;
+        }
+        if (!draft.length && !outgoing.count)
+        {
+            if (![manager removeItemAtURL:roomURL error:error]) return NO;
+            continue;
+        }
+
+        MXFileRoomStore *roomStore = [MXFileRoomStore new];
+        roomStore.partialAttributedTextMessage = draft;
+        NSURL *messagesURL = [roomURL URLByAppendingPathComponent:kMXFileStoreRoomMessagesFile];
+        if (!MXFileStoreWriteLocalArchive(roomStore, messagesURL, error)) return NO;
+
+        for (NSString *name in @[kMXFileStoreRoomStateFile, kMXFileStoreRoomAccountDataFile,
+                                 kMXFileStoreRoomReadReceiptsFile, kMXFileStoreRoomThreadedReadReceiptsFile])
+        {
+            NSURL *cacheURL = [roomURL URLByAppendingPathComponent:name];
+            if ([manager fileExistsAtPath:cacheURL.path] && ![manager removeItemAtURL:cacheURL error:error]) return NO;
+        }
+    }
+
+    [self.storeService resetSecondaryStoresWithSender:self];
+    [roomSummaryStore removeAllSummaries];
+    if (metaData.userAccountData || metaData.syncFilterId)
+    {
+        metaData.userAccountData = nil;
+        metaData.syncFilterId = nil;
+        metaDataHasChanged = YES;
+        [self saveMetaData];
+    }
+    return YES;
 }
 
 - (void)saveMetaData
@@ -2805,7 +2859,7 @@ static BOOL MXFileStoreSyncRollbackPath(NSURL *url, NSError **error)
     return NO;
 }
 
-static BOOL MXFileStoreWriteRollbackArchive(id object, NSURL *url, NSError **error)
+static BOOL MXFileStoreWriteLocalArchive(id object, NSURL *url, NSError **error)
 {
     NSData *archive = [NSKeyedArchiver archivedDataWithRootObject:object requiringSecureCoding:NO error:error];
     return archive
@@ -2907,7 +2961,13 @@ static BOOL MXFileStorePrepareRollbackDirectory(NSURL *url, NSError **error)
 {
     MXMemoryRoomOutgoingMessagesStore *decoded = [self readLocalArchiveAtURL:url rootClass:MXMemoryRoomOutgoingMessagesStore.class
                                                                substituteFor:nil error:error];
-    for (id event in [decoded outgoingMessages])
+    NSArray *messages = decoded.outgoingMessages;
+    if (decoded && ![messages isKindOfClass:NSArray.class])
+    {
+        if (error) *error = MXFileStoreLocalDataError(@"Invalid message collection in MXFileStore outgoing archive", nil);
+        return nil;
+    }
+    for (id event in messages)
     {
         if (![event isKindOfClass:MXEvent.class] || ![event eventId])
         {
@@ -2946,10 +3006,8 @@ static BOOL MXFileStorePrepareRollbackDirectory(NSURL *url, NSError **error)
     metadata.homeServer = credentials.homeServer;
     metadata.userId = credentials.userId;
     metadata.version = MXFileStoreCurrentVersion;
-    // MXFileStore сохранит выгруженные данные до первой подтверждённой позиции синка.
     metadata.eventStreamToken = nil;
-    metadata.preserveLocalDataWithoutSyncToken = YES;
-    return MXFileStoreWriteRollbackArchive(metadata, metadataURL, error);
+    return MXFileStoreWriteLocalArchive(metadata, metadataURL, error);
 }
 
 + (BOOL)persistLocalDataForRollbackAtURL:(NSURL *)fileStoreURL
@@ -3020,12 +3078,12 @@ static BOOL MXFileStorePrepareRollbackDirectory(NSURL *url, NSError **error)
         if (!writeDraft && !sqliteOutgoing.count && !removeOutgoing) continue;
         if (!MXFileStorePrepareRollbackDirectory(roomURL, error)) return NO;
 
-        if (writeDraft)
+        if (writeDraft || (sqliteOutgoing.count && !roomStore))
         {
             if (!roomStore) roomStore = [MXFileRoomStore new];
             // После завершённого импорта пустой черновик в SQLite означает удаление.
             roomStore.partialAttributedTextMessage = sqliteDraft;
-            if (!MXFileStoreWriteRollbackArchive(roomStore, messagesURL, error)) return NO;
+            if (!MXFileStoreWriteLocalArchive(roomStore, messagesURL, error)) return NO;
         }
 
         if (sqliteOutgoing.count)
@@ -3040,7 +3098,7 @@ static BOOL MXFileStorePrepareRollbackDirectory(NSURL *url, NSError **error)
                 [outgoingStore removeOutgoingMessage:event.eventId];
                 [outgoingStore storeOutgoingMessage:event];
             }
-            if (!MXFileStoreWriteRollbackArchive(outgoingStore, outgoingURL, error)) return NO;
+            if (!MXFileStoreWriteLocalArchive(outgoingStore, outgoingURL, error)) return NO;
         }
         else if (removeOutgoing && ![fileManager removeItemAtURL:outgoingURL error:error])
         {
