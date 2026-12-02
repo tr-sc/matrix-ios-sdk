@@ -196,7 +196,7 @@ final class MXSQLiteSessionStoreTests: XCTestCase {
                                                                       keyProvider: sandbox.keys, legacyFileStoreURL: destination)) { error in
                 XCTAssertEqual((error as NSError).code, MXSQLiteDeactivationError.Code.exportFailed.rawValue)
                 let underlying = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError
-                XCTAssertEqual(underlying?.localizedDescription, "Rollback destination is inside the SQLite account directory")
+                XCTAssertEqual(underlying?.localizedDescription, "Rollback path passes through the SQLite account directory")
             }
             XCTAssertEqual(try manager.contentsOfDirectory(atPath: payload.path), [])
             XCTAssertFalse(manager.fileExists(atPath: destination.appendingPathComponent("MXFileStore").path))
@@ -206,6 +206,43 @@ final class MXSQLiteSessionStoreTests: XCTestCase {
         try open(reopened)
         XCTAssertEqual(reopened.partialAttributedTextMessage(ofRoom: roomA)?.string, "draft")
         reopened.close()
+    }
+
+    func testDeactivationRejectsPathsThatEnterAndLeaveSQLiteThroughSymlinks() throws {
+        let store = makeStore()
+        try open(store)
+        store.storePartialAttributedTextMessage(forRoom: roomA, partialAttributedTextMessage: NSAttributedString(string: "draft"))
+        store.close()
+
+        let databaseDirectory = MXSQLiteStore.databaseURL(forUserId: userId, rootDirectory: sandbox.directory).deletingLastPathComponent()
+        let export = sandbox.directory.appendingPathComponent("export", isDirectory: true)
+        let outboundLink = databaseDirectory.appendingPathComponent("outbound", isDirectory: true)
+        let indirectLink = sandbox.directory.appendingPathComponent("indirect", isDirectory: true)
+        let manager = FileManager.default
+        try manager.createDirectory(at: export, withIntermediateDirectories: false)
+        try manager.createSymbolicLink(atPath: outboundLink.path, withDestinationPath: "../export")
+        try manager.createSymbolicLink(at: indirectLink, withDestinationURL: outboundLink)
+
+        for destination in [outboundLink, indirectLink, indirectLink.appendingPathComponent("nested")] {
+            XCTAssertThrowsError(try MXSQLiteSessionStore.deactivate(for: credentials, rootDirectory: sandbox.directory,
+                                                                      keyProvider: sandbox.keys, legacyFileStoreURL: destination)) { error in
+                XCTAssertEqual((error as NSError).code, MXSQLiteDeactivationError.Code.exportFailed.rawValue)
+                let underlying = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError
+                XCTAssertEqual(underlying?.localizedDescription, "Rollback path passes through the SQLite account directory")
+            }
+            XCTAssertTrue(MXSQLiteStore.hasDatabase(forUserId: userId, rootDirectory: sandbox.directory))
+            XCTAssertEqual(try manager.contentsOfDirectory(atPath: export.path), [])
+        }
+
+        let safeLink = sandbox.directory.appendingPathComponent("safe", isDirectory: true)
+        try manager.createSymbolicLink(atPath: safeLink.path, withDestinationPath: "export")
+        let safeDestination = safeLink.appendingPathComponent("nested", isDirectory: true)
+        try MXSQLiteSessionStore.deactivate(for: credentials, rootDirectory: sandbox.directory,
+                                             keyProvider: sandbox.keys, legacyFileStoreURL: safeDestination)
+        XCTAssertFalse(MXSQLiteStore.hasDatabase(forUserId: userId, rootDirectory: sandbox.directory))
+        let archive = try Data(contentsOf: safeDestination.appendingPathComponent("rooms/\(roomA)/messages"))
+        let roomStore = try NSKeyedUnarchiver.unarchiveTopLevelObjectWithData(archive) as? MXFileRoomStore
+        XCTAssertEqual(roomStore?.partialAttributedTextMessage?.string, "draft")
     }
 
     func testUnreadableSQLiteDataKeepsDatabaseAndKey() throws {

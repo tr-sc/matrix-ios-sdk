@@ -32,6 +32,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/param.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 NSUInteger const MXFileStoreCurrentVersion = 83;    // Check getUnreadRoomFromStore if you update this value. Delete this comment after
@@ -2868,30 +2870,74 @@ static BOOL MXFileStoreWriteLocalArchive(id object, NSURL *url, NSError **error)
         && MXFileStoreSyncPath(url, error);
 }
 
-static BOOL MXFileStoreValidateRollbackDirectory(NSURL *destination, NSURL *databaseDirectory, NSError **outError)
+static BOOL MXFileStoreValidateRollbackDirectory(NSURL *destination, const struct stat *databaseDirectory, NSError **outError)
 {
-    NSFileManager *manager = NSFileManager.defaultManager;
-    // Каталога выгрузки может ещё не быть. Проверяем ближайшего существующего предка.
-    for (NSURL *ancestor = destination; ancestor.path.length; ancestor = ancestor.URLByDeletingLastPathComponent)
+    NSString *destinationPath = destination.path;
+    if (!destination.isFileURL || ![destinationPath hasPrefix:@"/"])
     {
-        NSURLRelationship relationship;
-        NSError *error;
-        if ([manager getRelationship:&relationship ofDirectoryAtURL:databaseDirectory
-                          toItemAtURL:ancestor.URLByResolvingSymlinksInPath error:&error])
+        if (outError) *outError = MXFileStoreLocalDataError(@"Invalid rollback destination path", nil);
+        return NO;
+    }
+
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSArray<NSString *> *components = [destinationPath componentsSeparatedByString:@"/"];
+    NSMutableArray<NSString *> *remaining = [components.reverseObjectEnumerator.allObjects mutableCopy];
+    NSString *directory = @"/";
+    NSUInteger followedLinks = 0;
+    // Проверяем каждый переход. Ссылка внутри SQLite может вести наружу и исчезнуть при удалении базы.
+    while (remaining.count)
+    {
+        NSString *component = remaining.lastObject;
+        [remaining removeLastObject];
+        if (!component.length || [component isEqualToString:@"."]) continue;
+        if ([component isEqualToString:@".."])
         {
-            if (relationship == NSURLRelationshipOther) return YES;
-            if (outError) *outError = MXFileStoreLocalDataError(@"Rollback destination is inside the SQLite account directory", nil);
-            return NO;
+            directory = directory.stringByDeletingLastPathComponent;
+            continue;
         }
-        if (![error.domain isEqualToString:NSCocoaErrorDomain] || error.code != NSFileReadNoSuchFileError)
+
+        NSString *path = [directory stringByAppendingPathComponent:component];
+        struct stat entry;
+        if (lstat(path.fileSystemRepresentation, &entry) == -1)
         {
+            int lookupError = errno;
+            if (lookupError == ENOENT)
+            {
+                directory = path;
+                continue;
+            }
+            NSError *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:lookupError userInfo:nil];
             if (outError) *outError = MXFileStoreLocalDataError(@"Cannot validate the rollback destination", error);
             return NO;
         }
-        if ([ancestor.path isEqualToString:@"/"]) break;
+        if (entry.st_dev == databaseDirectory->st_dev && entry.st_ino == databaseDirectory->st_ino)
+        {
+            if (outError) *outError = MXFileStoreLocalDataError(@"Rollback path passes through the SQLite account directory", nil);
+            return NO;
+        }
+        if (!S_ISLNK(entry.st_mode))
+        {
+            directory = path;
+            continue;
+        }
+
+        if (++followedLinks > MAXSYMLINKS)
+        {
+            if (outError) *outError = MXFileStoreLocalDataError(@"Too many symbolic links in the rollback destination", nil);
+            return NO;
+        }
+        NSError *error;
+        NSString *target = [manager destinationOfSymbolicLinkAtPath:path error:&error];
+        if (!target)
+        {
+            if (outError) *outError = MXFileStoreLocalDataError(@"Cannot read a symbolic link in the rollback destination", error);
+            return NO;
+        }
+        if ([target hasPrefix:@"/"]) directory = @"/";
+        NSArray<NSString *> *targetComponents = [target componentsSeparatedByString:@"/"];
+        [remaining addObjectsFromArray:targetComponents.reverseObjectEnumerator.allObjects];
     }
-    if (outError) *outError = MXFileStoreLocalDataError(@"Cannot validate the rollback destination", nil);
-    return NO;
+    return YES;
 }
 
 static BOOL MXFileStorePrepareRollbackDirectory(NSURL *url, NSError **error)
@@ -3047,9 +3093,15 @@ static BOOL MXFileStorePrepareRollbackDirectory(NSURL *url, NSError **error)
 {
     NSFileManager *fileManager = NSFileManager.defaultManager;
     NSURL *roomsURL = [fileStoreURL URLByAppendingPathComponent:kMXFileStoreRoomsFolder isDirectory:YES];
-    NSURL *databaseDirectory = sqliteDirectory.URLByResolvingSymlinksInPath;
-    if (!MXFileStoreValidateRollbackDirectory(fileStoreURL, databaseDirectory, error)
-        || !MXFileStoreValidateRollbackDirectory(roomsURL, databaseDirectory, error)) return NO;
+    struct stat databaseDirectory;
+    if (stat(sqliteDirectory.fileSystemRepresentation, &databaseDirectory) == -1)
+    {
+        NSError *lookupError = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+        if (error) *error = MXFileStoreLocalDataError(@"Cannot locate the SQLite account directory", lookupError);
+        return NO;
+    }
+    if (!MXFileStoreValidateRollbackDirectory(fileStoreURL, &databaseDirectory, error)
+        || !MXFileStoreValidateRollbackDirectory(roomsURL, &databaseDirectory, error)) return NO;
 
     NSArray<NSURL *> *legacyRoomURLs = [self localDataRoomDirectoriesAtURL:fileStoreURL error:error];
     if (!legacyRoomURLs) return NO;
@@ -3062,7 +3114,7 @@ static BOOL MXFileStorePrepareRollbackDirectory(NSURL *url, NSError **error)
     for (NSString *roomId in roomIds)
     {
         NSURL *roomURL = [roomsURL URLByAppendingPathComponent:roomId isDirectory:YES];
-        if (!MXFileStoreValidateRollbackDirectory(roomURL, databaseDirectory, error)) return NO;
+        if (!MXFileStoreValidateRollbackDirectory(roomURL, &databaseDirectory, error)) return NO;
     }
     if (!MXFileStorePrepareRollbackDirectory(fileStoreURL, error)
         || !MXFileStorePrepareRollbackDirectory(roomsURL, error)) return NO;
