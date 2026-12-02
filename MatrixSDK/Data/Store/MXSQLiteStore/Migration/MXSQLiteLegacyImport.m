@@ -188,7 +188,8 @@ static NSNumber *MXSQLiteReadLegacyImportMarker(MXSQLiteConnection *connection, 
 {
     // Читаем только закоммиченные данные. Ошибка чтения отличается от пустой базы.
     __block NSError *readError;
-    NSDictionary *snapshot = [store.database read:^id(MXSQLiteConnection *connection) {
+    MXSQLiteDatabase *database = store.database;
+    NSDictionary *snapshot = [database read:^id(MXSQLiteConnection *connection) {
         NSNumber *marker = MXSQLiteReadLegacyImportMarker(connection, &readError);
         if (!marker) return nil;
         NSMutableDictionary<NSString *, NSAttributedString *> *drafts = [NSMutableDictionary dictionary];
@@ -247,6 +248,7 @@ static NSNumber *MXSQLiteReadLegacyImportMarker(MXSQLiteConnection *connection, 
     }
 
     return [MXFileStore persistLocalDataForRollbackAtURL:fileStoreURL
+                                      avoidingDirectory:database.url.URLByDeletingLastPathComponent
                                             credentials:credentials
                                                  drafts:snapshot[@"drafts"]
                                                outgoing:snapshot[@"outgoing"]

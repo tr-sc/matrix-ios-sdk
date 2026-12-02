@@ -176,6 +176,38 @@ final class MXSQLiteSessionStoreTests: XCTestCase {
         reopened.close()
     }
 
+    func testDeactivationRejectsRoomDirectorySymlinksIntoSQLite() throws {
+        let store = makeStore()
+        try open(store)
+        store.storePartialAttributedTextMessage(forRoom: roomA, partialAttributedTextMessage: NSAttributedString(string: "draft"))
+        store.close()
+
+        let databaseDirectory = MXSQLiteStore.databaseURL(forUserId: userId, rootDirectory: sandbox.directory).deletingLastPathComponent()
+        let payload = databaseDirectory.appendingPathComponent("payload", isDirectory: true)
+        let manager = FileManager.default
+        try manager.createDirectory(at: payload, withIntermediateDirectories: false)
+        for directory in ["rooms", "rooms/\(roomA)"] {
+            let destination = sandbox.directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            let link = destination.appendingPathComponent(directory, isDirectory: true)
+            try manager.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try manager.createSymbolicLink(at: link, withDestinationURL: payload)
+
+            XCTAssertThrowsError(try MXSQLiteSessionStore.deactivate(for: credentials, rootDirectory: sandbox.directory,
+                                                                      keyProvider: sandbox.keys, legacyFileStoreURL: destination)) { error in
+                XCTAssertEqual((error as NSError).code, MXSQLiteDeactivationError.Code.exportFailed.rawValue)
+                let underlying = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError
+                XCTAssertEqual(underlying?.localizedDescription, "Rollback destination is inside the SQLite account directory")
+            }
+            XCTAssertEqual(try manager.contentsOfDirectory(atPath: payload.path), [])
+            XCTAssertFalse(manager.fileExists(atPath: destination.appendingPathComponent("MXFileStore").path))
+            XCTAssertTrue(MXSQLiteStore.hasDatabase(forUserId: userId, rootDirectory: sandbox.directory))
+        }
+        let reopened = makeStore()
+        try open(reopened)
+        XCTAssertEqual(reopened.partialAttributedTextMessage(ofRoom: roomA)?.string, "draft")
+        reopened.close()
+    }
+
     func testUnreadableSQLiteDataKeepsDatabaseAndKey() throws {
         let store = makeStore()
         try open(store)

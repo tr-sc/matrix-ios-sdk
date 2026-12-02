@@ -299,6 +299,8 @@ final class MXSQLiteLegacyImportTests: XCTestCase {
         let cachedEvent = MXSQLiteStoreHarness.message(eventId: "$cached", roomId: roomA)
         fileStore.storeEvent(forRoom: roomA, event: cachedEvent, direction: .forwards)
         fileStore.storePaginationToken(ofRoom: roomA, andToken: "cached-pagination")
+        fileStore.userAccountData = ["m.test": ["cached": true]]
+        fileStore.syncFilterId = "cached-filter"
         fileStore.commit()
         fileStore.close()
         UserDefaults.standard.set(["position": "file-store-pos"], forKey: positionKey)
@@ -308,16 +310,31 @@ final class MXSQLiteLegacyImportTests: XCTestCase {
         let checkpointed = openFileStore()
         XCTAssertNotNil(checkpointed.event(withEventId: "$cached", inRoom: roomA))
         XCTAssertEqual(checkpointed.outgoingMessages(inRoom: roomB)?.compactMap(\.eventId), ["~rollback"])
+        XCTAssertNotNil(checkpointed.userAccountData)
+        XCTAssertEqual(checkpointed.syncFilterId, "cached-filter")
         checkpointed.close()
 
         // M_UNKNOWN_POS сбрасывает позицию до ответа на повторный запрос.
+        let metadataURL = fileStoreURL.appendingPathComponent("MXFileStore")
+        let previousMetadataURL = fileStoreURL.appendingPathComponent("previous-metadata")
+        let previousMetadata = try Data(contentsOf: metadataURL)
+        try FileManager.default.linkItem(at: metadataURL, to: previousMetadataURL)
         UserDefaults.standard.removeObject(forKey: positionKey)
         let reopened = openFileStore()
+        XCTAssertEqual(try Data(contentsOf: previousMetadataURL), previousMetadata)
+        XCTAssertNotEqual(try Data(contentsOf: metadataURL), previousMetadata)
         XCTAssertNil(reopened.event(withEventId: "$cached", inRoom: roomA))
         XCTAssertNil(reopened.paginationToken(ofRoom: roomA))
+        XCTAssertNil(reopened.userAccountData)
+        XCTAssertNil(reopened.syncFilterId)
         XCTAssertEqual(reopened.partialAttributedTextMessage(ofRoom: roomA)?.string, "survives startup")
         XCTAssertEqual(reopened.outgoingMessages(inRoom: roomB)?.compactMap(\.eventId), ["~rollback"])
         reopened.close()
+
+        let restarted = openFileStore()
+        XCTAssertEqual(restarted.partialAttributedTextMessage(ofRoom: roomA)?.string, "survives startup")
+        XCTAssertEqual(restarted.outgoingMessages(inRoom: roomB)?.compactMap(\.eventId), ["~rollback"])
+        restarted.close()
 
         XCTAssertEqual(try fileStoreURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
         XCTAssertFalse(MXSQLiteStore.hasDatabase(forUserId: userId, rootDirectory: sandbox.directory))

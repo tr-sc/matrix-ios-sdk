@@ -23,36 +23,6 @@ static NSError *MXSQLiteDeactivationFailure(MXSQLiteDeactivationError code, NSSt
     return [NSError errorWithDomain:MXSQLiteDeactivationErrorDomain code:code userInfo:details];
 }
 
-static BOOL MXSQLiteRollbackDestinationIsSafe(NSURL *destination, NSURL *databaseDirectory, NSError **outError)
-{
-    NSFileManager *manager = NSFileManager.defaultManager;
-    NSURL *directory = databaseDirectory.URLByResolvingSymlinksInPath;
-    // Каталога выгрузки может ещё не быть. Проверяем ближайшего существующего предка.
-    for (NSURL *ancestor = destination; ancestor.path.length; ancestor = ancestor.URLByDeletingLastPathComponent)
-    {
-        NSURLRelationship relationship;
-        NSError *error;
-        if ([manager getRelationship:&relationship ofDirectoryAtURL:directory
-                          toItemAtURL:ancestor.URLByResolvingSymlinksInPath error:&error])
-        {
-            if (relationship == NSURLRelationshipOther) return YES;
-            if (outError) *outError = MXSQLiteDeactivationFailure(MXSQLiteDeactivationErrorExportFailed,
-                                                                  @"Rollback destination is inside the SQLite account directory", nil);
-            return NO;
-        }
-        if (![error.domain isEqualToString:NSCocoaErrorDomain] || error.code != NSFileReadNoSuchFileError)
-        {
-            if (outError) *outError = MXSQLiteDeactivationFailure(MXSQLiteDeactivationErrorExportFailed,
-                                                                  @"Cannot validate the rollback destination", error);
-            return NO;
-        }
-        if ([ancestor.path isEqualToString:@"/"]) break;
-    }
-    if (outError) *outError = MXSQLiteDeactivationFailure(MXSQLiteDeactivationErrorExportFailed,
-                                                          @"Cannot validate the rollback destination", nil);
-    return NO;
-}
-
 @interface MXSQLiteSessionStore ()
 @property (nonatomic, readwrite, nullable) MXSQLiteLegacyImportResult *legacyImportResult;
 @end
@@ -127,7 +97,6 @@ static BOOL MXSQLiteRollbackDestinationIsSafe(NSURL *destination, NSURL *databas
     }
     NSURL *databaseDirectory = databaseURL.URLByDeletingLastPathComponent;
     NSURL *legacy = legacyFileStoreURL ?: [MXSQLiteLegacyImport fileStoreURLForUserId:userId];
-    if (!MXSQLiteRollbackDestinationIsSafe(legacy, databaseDirectory, outError)) return NO;
 
     // Читаем базу без записи. Обычный писатель может пересоздать повреждённую базу.
     MXSQLiteStore *store = [[MXSQLiteStore alloc] initWithKeyProvider:keyProvider rootDirectory:rootDirectory readOnly:YES];

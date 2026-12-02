@@ -199,6 +199,7 @@ typedef NS_OPTIONS(NSInteger, MXFileStorePreloadOptions)
 
 /// Записать локальные данные перед открытием MXFileStore. Успех подтверждает синхронизацию файлов и каталогов.
 + (BOOL)persistLocalDataForRollbackAtURL:(NSURL *)fileStoreURL
+                      avoidingDirectory:(NSURL *)sqliteDirectory
                             credentials:(MXCredentials *)credentials
                                  drafts:(NSDictionary<NSString *, NSAttributedString *> *)drafts
                                outgoing:(NSDictionary<NSString *, NSArray<MXEvent *> *> *)outgoing

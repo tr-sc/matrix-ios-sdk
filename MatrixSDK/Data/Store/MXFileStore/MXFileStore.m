@@ -57,6 +57,7 @@ static NSString *const kMXFileStoreRoomThreadedReadReceiptsFile = @"threadedRead
 static NSUInteger preloadOptions;
 
 static BOOL MXFileStoreWriteLocalArchive(id object, NSURL *url, NSError **error);
+static BOOL MXFileStoreSyncPath(NSURL *url, NSError **error);
 
 @interface MXFileStore ()
 {
@@ -2090,8 +2091,8 @@ static BOOL MXFileStoreWriteLocalArchive(id object, NSURL *url, NSError **error)
     {
         metaData.userAccountData = nil;
         metaData.syncFilterId = nil;
-        metaDataHasChanged = YES;
-        [self saveMetaData];
+        NSURL *metadataURL = [storeURL URLByAppendingPathComponent:kMXFileStoreMedaDataFile];
+        return MXFileStoreWriteLocalArchive(metaData, metadataURL, error) && MXFileStoreSyncPath(storeURL, error);
     }
     return YES;
 }
@@ -2840,7 +2841,7 @@ static NSError *MXFileStoreLocalDataError(NSString *description, NSError *underl
 
 static NSString *const kLegacyDraftKey = @"partialAttributedTextMessage";
 
-static BOOL MXFileStoreSyncRollbackPath(NSURL *url, NSError **error)
+static BOOL MXFileStoreSyncPath(NSURL *url, NSError **error)
 {
     int fd = open(url.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
     if (fd >= 0)
@@ -2864,7 +2865,33 @@ static BOOL MXFileStoreWriteLocalArchive(id object, NSURL *url, NSError **error)
     NSData *archive = [NSKeyedArchiver archivedDataWithRootObject:object requiringSecureCoding:NO error:error];
     return archive
         && [archive writeToURL:url options:NSDataWritingAtomic | NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication error:error]
-        && MXFileStoreSyncRollbackPath(url, error);
+        && MXFileStoreSyncPath(url, error);
+}
+
+static BOOL MXFileStoreValidateRollbackDirectory(NSURL *destination, NSURL *databaseDirectory, NSError **outError)
+{
+    NSFileManager *manager = NSFileManager.defaultManager;
+    // Каталога выгрузки может ещё не быть. Проверяем ближайшего существующего предка.
+    for (NSURL *ancestor = destination; ancestor.path.length; ancestor = ancestor.URLByDeletingLastPathComponent)
+    {
+        NSURLRelationship relationship;
+        NSError *error;
+        if ([manager getRelationship:&relationship ofDirectoryAtURL:databaseDirectory
+                          toItemAtURL:ancestor.URLByResolvingSymlinksInPath error:&error])
+        {
+            if (relationship == NSURLRelationshipOther) return YES;
+            if (outError) *outError = MXFileStoreLocalDataError(@"Rollback destination is inside the SQLite account directory", nil);
+            return NO;
+        }
+        if (![error.domain isEqualToString:NSCocoaErrorDomain] || error.code != NSFileReadNoSuchFileError)
+        {
+            if (outError) *outError = MXFileStoreLocalDataError(@"Cannot validate the rollback destination", error);
+            return NO;
+        }
+        if ([ancestor.path isEqualToString:@"/"]) break;
+    }
+    if (outError) *outError = MXFileStoreLocalDataError(@"Cannot validate the rollback destination", nil);
+    return NO;
 }
 
 static BOOL MXFileStorePrepareRollbackDirectory(NSURL *url, NSError **error)
@@ -2873,7 +2900,7 @@ static BOOL MXFileStorePrepareRollbackDirectory(NSURL *url, NSError **error)
     NSURL *parent = url.URLByDeletingLastPathComponent;
     if (![manager fileExistsAtPath:parent.path] && !MXFileStorePrepareRollbackDirectory(parent, error)) return NO;
     return [manager createDirectoryExcludedFromBackupAtPath:url.path error:error]
-        && MXFileStoreSyncRollbackPath(parent, error);
+        && MXFileStoreSyncPath(parent, error);
 }
 
 /// Подменяет `MXFileRoomStore` при разархивировании: берёт только черновик, историю не трогает.
@@ -3011,6 +3038,7 @@ static BOOL MXFileStorePrepareRollbackDirectory(NSURL *url, NSError **error)
 }
 
 + (BOOL)persistLocalDataForRollbackAtURL:(NSURL *)fileStoreURL
+                      avoidingDirectory:(NSURL *)sqliteDirectory
                             credentials:(MXCredentials *)credentials
                                  drafts:(NSDictionary<NSString *, NSAttributedString *> *)drafts
                                outgoing:(NSDictionary<NSString *, NSArray<MXEvent *> *> *)outgoing
@@ -3019,13 +3047,9 @@ static BOOL MXFileStorePrepareRollbackDirectory(NSURL *url, NSError **error)
 {
     NSFileManager *fileManager = NSFileManager.defaultManager;
     NSURL *roomsURL = [fileStoreURL URLByAppendingPathComponent:kMXFileStoreRoomsFolder isDirectory:YES];
-    NSError *writeError;
-    if (!MXFileStorePrepareRollbackDirectory(fileStoreURL, &writeError)
-        || !MXFileStorePrepareRollbackDirectory(roomsURL, &writeError))
-    {
-        if (error) *error = writeError;
-        return NO;
-    }
+    NSURL *databaseDirectory = sqliteDirectory.URLByResolvingSymlinksInPath;
+    if (!MXFileStoreValidateRollbackDirectory(fileStoreURL, databaseDirectory, error)
+        || !MXFileStoreValidateRollbackDirectory(roomsURL, databaseDirectory, error)) return NO;
 
     NSArray<NSURL *> *legacyRoomURLs = [self localDataRoomDirectoriesAtURL:fileStoreURL error:error];
     if (!legacyRoomURLs) return NO;
@@ -3035,6 +3059,13 @@ static BOOL MXFileStorePrepareRollbackDirectory(NSURL *url, NSError **error)
     {
         [roomIds addObject:roomURL.lastPathComponent];
     }
+    for (NSString *roomId in roomIds)
+    {
+        NSURL *roomURL = [roomsURL URLByAppendingPathComponent:roomId isDirectory:YES];
+        if (!MXFileStoreValidateRollbackDirectory(roomURL, databaseDirectory, error)) return NO;
+    }
+    if (!MXFileStorePrepareRollbackDirectory(fileStoreURL, error)
+        || !MXFileStorePrepareRollbackDirectory(roomsURL, error)) return NO;
 
     NSURL *backupURL = [fileStoreURL URLByAppendingPathComponent:kMXFileStoreBackupFolder isDirectory:YES];
     if ([fileManager fileExistsAtPath:backupURL.path])
@@ -3045,11 +3076,7 @@ static BOOL MXFileStorePrepareRollbackDirectory(NSURL *url, NSError **error)
             return NO;
         }
         // После завершённого импорта SQLite хранит актуальные данные. Старый бэкап мог бы восстановить прежние метаданные.
-        if (![fileManager removeItemAtURL:backupURL error:&writeError])
-        {
-            if (error) *error = writeError;
-            return NO;
-        }
+        if (![fileManager removeItemAtURL:backupURL error:error]) return NO;
     }
     for (NSString *roomId in roomIds)
     {
@@ -3104,12 +3131,12 @@ static BOOL MXFileStorePrepareRollbackDirectory(NSURL *url, NSError **error)
         {
             return NO;
         }
-        if (!MXFileStoreSyncRollbackPath(roomURL, error)) return NO;
+        if (!MXFileStoreSyncPath(roomURL, error)) return NO;
     }
 
-    return MXFileStoreSyncRollbackPath(roomsURL, error)
+    return MXFileStoreSyncPath(roomsURL, error)
         && [self writeRollbackMetadataAtURL:fileStoreURL credentials:credentials error:error]
-        && MXFileStoreSyncRollbackPath(fileStoreURL, error);
+        && MXFileStoreSyncPath(fileStoreURL, error);
 }
 
 @end
