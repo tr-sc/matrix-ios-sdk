@@ -151,6 +151,26 @@ final class MXSQLiteSessionStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
     }
 
+    func testFlushReportsWhenItCannotWrite() throws {
+        let store = makeStore()
+        XCTAssertThrowsError(try store.flushWithError())
+        try open(store)
+        defer { store.close() }
+        store.storePartialAttributedTextMessage(forRoom: roomA, partialAttributedTextMessage: NSAttributedString(string: "pending"))
+        let database = try XCTUnwrap(store.database)
+        try database.writer { _ in
+            XCTAssertThrowsError(try store.flushWithError())
+        }
+        XCTAssertEqual(count(store, "SELECT COUNT(*) FROM room WHERE draft IS NOT NULL"), 0)
+        try store.flushWithError()
+        XCTAssertEqual(count(store, "SELECT COUNT(*) FROM room WHERE draft IS NOT NULL"), 1)
+
+        let reader = MXSQLiteStore(keyProvider: sandbox.keys, rootDirectory: sandbox.directory, readOnly: true)
+        try open(reader)
+        defer { reader.close() }
+        XCTAssertThrowsError(try reader.flushWithError())
+    }
+
     func testDeactivationRejectsDestinationsInsideTheDatabaseDirectory() throws {
         let store = makeStore()
         try open(store)

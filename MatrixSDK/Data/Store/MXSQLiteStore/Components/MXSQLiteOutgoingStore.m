@@ -283,6 +283,11 @@ static NSString *const kColumnDraft = @"draft";
     return [value isKindOfClass:NSAttributedString.class] ? value : nil;
 }
 
+- (void)updateCommittedDrafts:(NSDictionary<NSString *, NSAttributedString *> *)drafts
+{
+    [self.drafts updateCommittedCacheWithObjects:drafts];
+}
+
 #pragma mark - MXSQLiteStoreComponent
 
 - (MXSQLiteCommitBody)takePendingWrites

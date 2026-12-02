@@ -104,8 +104,8 @@ static NSNumber *MXSQLiteReadLegacyImportMarker(MXSQLiteConnection *connection, 
     }
     CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
     NSUInteger outgoingCount = 0;
-    NSUInteger draftCount = 0;
     NSUInteger roomCount = 0;
+    NSMutableDictionary<NSString *, NSAttributedString *> *importedDrafts = [NSMutableDictionary dictionary];
     for (NSURL *roomURL in roomURLs)
     {
         @autoreleasepool
@@ -143,9 +143,9 @@ static NSNumber *MXSQLiteReadLegacyImportMarker(MXSQLiteConnection *connection, 
                     return result;
                 }
                 [outgoingComponent storePartialAttributedTextMessageForRoom:roomId partialAttributedTextMessage:draft];
+                importedDrafts[roomId] = draft;
             }
             outgoingCount += outgoing.count;
-            draftCount += draft.length ? 1 : 0;
             roomCount += (outgoing.count || draft.length) ? 1 : 0;
         }
     }
@@ -172,7 +172,8 @@ static NSNumber *MXSQLiteReadLegacyImportMarker(MXSQLiteConnection *connection, 
     if (!result.skipped)
     {
         result.outgoingCount = outgoingCount;
-        result.draftCount = draftCount;
+        [(id<MXSQLiteOutgoingStoring>)store updateCommittedDrafts:importedDrafts];
+        result.draftCount = importedDrafts.count;
         result.roomCount = roomCount;
     }
 

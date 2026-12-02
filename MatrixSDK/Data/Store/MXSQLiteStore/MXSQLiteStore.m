@@ -666,9 +666,18 @@ NSInteger const MXSQLiteExtensionBusyTimeoutMilliseconds = 1000;
 - (BOOL)flushWithError:(NSError **)outError
 {
     MXSQLiteDatabase *database = self.context.database;
-    if (!database || !self.canWrite || database.isOnWriterQueue)
+    if (!database)
     {
-        return database != nil;
+        if (outError) *outError = [NSError errorWithDomain:MXSQLiteErrorDomain code:MXSQLiteErrorClosed
+                                                 userInfo:@{NSLocalizedDescriptionKey: @"Cannot flush a closed SQLite store"}];
+        return NO;
+    }
+    if (!self.canWrite || database.isOnWriterQueue)
+    {
+        NSString *reason = !self.canWrite ? @"SQLite store is not open for writing" : @"Cannot flush on the SQLite writer queue";
+        if (outError) *outError = [NSError errorWithDomain:MXSQLiteErrorDomain code:MXSQLiteErrorStatementFailed
+                                                 userInfo:@{NSLocalizedDescriptionKey: reason}];
+        return NO;
     }
     NSArray<NSArray *> *parts = [self takePendingWrites];
     NSArray<NSString *> *deletions = [self takePendingRoomDeletions];

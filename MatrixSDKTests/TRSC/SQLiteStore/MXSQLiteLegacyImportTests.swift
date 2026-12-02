@@ -69,11 +69,18 @@ final class MXSQLiteLegacyImportTests: XCTestCase {
         try writeLegacyRoom(roomB, outgoing: [], draft: "draft B")
         try writeLegacyRoom("!empty:example.org", outgoing: [], draft: nil)
 
+        harness.store.storePartialAttributedTextMessage(forRoom: roomA, partialAttributedTextMessage: NSAttributedString(string: "old draft"))
+        harness.commit()
+        XCTAssertEqual(harness.store.partialAttributedTextMessage(ofRoom: roomA)?.string, "old draft")
+        XCTAssertNil(harness.store.partialAttributedTextMessage(ofRoom: roomB))
+
         let result = MXSQLiteLegacyImport.importFromFileStore(at: legacy, into: harness.store)
         XCTAssertFalse(result.skipped)
         XCTAssertEqual(result.outgoingCount, 2)
         XCTAssertEqual(result.draftCount, 2)
         XCTAssertEqual(result.roomCount, 2)
+        XCTAssertEqual(harness.store.partialAttributedTextMessage(ofRoom: roomA)?.string, "draft A")
+        XCTAssertEqual(harness.store.partialAttributedTextMessage(ofRoom: roomB)?.string, "draft B")
 
         // Импорт сразу на диске: переоткрытие без commit.
         let reopened = try harness.reopen()
@@ -335,6 +342,26 @@ final class MXSQLiteLegacyImportTests: XCTestCase {
         XCTAssertEqual(restarted.partialAttributedTextMessage(ofRoom: roomA)?.string, "survives startup")
         XCTAssertEqual(restarted.outgoingMessages(inRoom: roomB)?.compactMap(\.eventId), ["~rollback"])
         restarted.close()
+
+        let invalidDraftArchive = Data("corrupt room archive".utf8)
+        let invalidOutgoingArchive = Data("corrupt outgoing archive".utf8)
+        try invalidDraftArchive.write(to: outgoingRoomMessages)
+        let draftRoomOutgoing = fileStoreURL.appendingPathComponent("rooms/\(roomA)/outgoingMessages")
+        try invalidOutgoingArchive.write(to: draftRoomOutgoing)
+        XCTAssertFalse(MXSQLiteLegacyImport.importFromFileStore(at: fileStoreURL, into: harness.store).succeeded)
+
+        let recovered = openFileStore()
+        XCTAssertEqual(recovered.partialAttributedTextMessage(ofRoom: roomA)?.string, "survives startup")
+        XCTAssertEqual(recovered.outgoingMessages(inRoom: roomB)?.compactMap(\.eventId), ["~rollback"])
+        recovered.close()
+        let manager = FileManager.default
+        let quarantine = fileStoreURL.appendingPathComponent("corruptArchives", isDirectory: true)
+        for (roomId, archive) in [(roomA, invalidOutgoingArchive), (roomB, invalidDraftArchive)] {
+            let folder = quarantine.appendingPathComponent(roomId, isDirectory: true)
+            let isolated = try manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            XCTAssertEqual(isolated.count, 1)
+            XCTAssertEqual(try Data(contentsOf: XCTUnwrap(isolated.first)), archive)
+        }
 
         XCTAssertEqual(try fileStoreURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
         XCTAssertFalse(MXSQLiteStore.hasDatabase(forUserId: userId, rootDirectory: sandbox.directory))

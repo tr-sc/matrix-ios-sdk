@@ -57,6 +57,8 @@ static NSString *const kMXFileStoreRoomUnreadRoomsFile = @"unreadRooms";
 static NSString *const kMXFileStoreRoomThreadedReadReceiptsFile = @"threadedReadReceipts";
 
 static NSUInteger preloadOptions;
+static NSString *const kMXFileStoreLocalDataErrorDomain = @"MXFileStoreLocalDataError";
+static NSInteger const kMXFileStoreCorruptArchive = 2;
 
 static BOOL MXFileStoreWriteLocalArchive(id object, NSURL *url, NSError **error);
 static BOOL MXFileStoreSyncPath(NSURL *url, NSError **error);
@@ -2044,6 +2046,27 @@ static BOOL MXFileStoreSyncPath(NSURL *url, NSError **error);
     }
 }
 
+- (BOOL)quarantineCorruptArchiveNamed:(NSString *)name inRoomAtURL:(NSURL *)roomURL
+                            readError:(NSError *)readError error:(NSError **)error
+{
+    if (!readError) return YES;
+    if (![readError.domain isEqualToString:kMXFileStoreLocalDataErrorDomain] || readError.code != kMXFileStoreCorruptArchive)
+    {
+        if (error) *error = readError;
+        return NO;
+    }
+
+    NSString *quarantineRoot = [storePath stringByAppendingPathComponent:@"corruptArchives"];
+    NSString *quarantine = [quarantineRoot stringByAppendingPathComponent:roomURL.lastPathComponent];
+    NSFileManager *manager = NSFileManager.defaultManager;
+    if (![manager createDirectoryExcludedFromBackupAtPath:quarantine error:error]) return NO;
+    NSString *filename = [NSString stringWithFormat:@"%@-%@", NSUUID.UUID.UUIDString, name];
+    NSString *source = [roomURL.path stringByAppendingPathComponent:name];
+    if (![manager moveItemAtPath:source toPath:[quarantine stringByAppendingPathComponent:filename] error:error]) return NO;
+    MXLogWarning(@"[MXFileStore] Isolated corrupt %@ archive for room %@: %@", name, roomURL.lastPathComponent, readError);
+    return YES;
+}
+
 - (BOOL)clearSyncCachePreservingLocalDataWithError:(NSError **)error
 {
     NSFileManager *manager = NSFileManager.defaultManager;
@@ -2060,14 +2083,12 @@ static BOOL MXFileStoreSyncPath(NSURL *url, NSError **error);
     if (!roomURLs) return NO;
     for (NSURL *roomURL in roomURLs)
     {
-        NSError *readError;
-        NSAttributedString *draft = [MXFileStore localDraftInRoomAtURL:roomURL error:&readError];
-        NSArray<MXEvent *> *outgoing = readError ? nil : [MXFileStore localOutgoingMessagesInRoomAtURL:roomURL error:&readError];
-        if (readError)
-        {
-            if (error) *error = readError;
-            return NO;
-        }
+        NSError *draftError;
+        NSAttributedString *draft = [MXFileStore localDraftInRoomAtURL:roomURL error:&draftError];
+        if (![self quarantineCorruptArchiveNamed:kMXFileStoreRoomMessagesFile inRoomAtURL:roomURL readError:draftError error:error]) return NO;
+        NSError *outgoingError;
+        NSArray<MXEvent *> *outgoing = [MXFileStore localOutgoingMessagesInRoomAtURL:roomURL error:&outgoingError];
+        if (![self quarantineCorruptArchiveNamed:kMXFileStoreRoomOutgoingMessagesFile inRoomAtURL:roomURL readError:outgoingError error:error]) return NO;
         if (!draft.length && !outgoing.count)
         {
             if (![manager removeItemAtURL:roomURL error:error]) return NO;
@@ -2838,7 +2859,13 @@ static NSError *MXFileStoreLocalDataError(NSString *description, NSError *underl
 {
     NSMutableDictionary *details = [@{NSLocalizedDescriptionKey: description} mutableCopy];
     if (underlying) details[NSUnderlyingErrorKey] = underlying;
-    return [NSError errorWithDomain:@"MXFileStoreLocalDataError" code:1 userInfo:details];
+    return [NSError errorWithDomain:kMXFileStoreLocalDataErrorDomain code:1 userInfo:details];
+}
+
+static NSError *MXFileStoreCorruptArchiveError(NSString *description, NSError *underlying)
+{
+    return [NSError errorWithDomain:kMXFileStoreLocalDataErrorDomain code:kMXFileStoreCorruptArchive
+                           userInfo:MXFileStoreLocalDataError(description, underlying).userInfo];
 }
 
 static NSString *const kLegacyDraftKey = @"partialAttributedTextMessage";
@@ -3026,7 +3053,7 @@ static BOOL MXFileStorePrepareRollbackDirectory(NSURL *url, NSError **error)
     {
         MXLogWarning(@"[MXFileStore] Local data archive is unreadable: %@", exception.reason);
     }
-    if (error) *error = MXFileStoreLocalDataError(@"MXFileStore archive is unreadable", readError);
+    if (error) *error = MXFileStoreCorruptArchiveError(@"MXFileStore archive is unreadable", readError);
     return nil;
 }
 
@@ -3037,14 +3064,14 @@ static BOOL MXFileStorePrepareRollbackDirectory(NSURL *url, NSError **error)
     NSArray *messages = decoded.outgoingMessages;
     if (decoded && ![messages isKindOfClass:NSArray.class])
     {
-        if (error) *error = MXFileStoreLocalDataError(@"Invalid message collection in MXFileStore outgoing archive", nil);
+        if (error) *error = MXFileStoreCorruptArchiveError(@"Invalid message collection in MXFileStore outgoing archive", nil);
         return nil;
     }
     for (id event in messages)
     {
         if (![event isKindOfClass:MXEvent.class] || ![event eventId])
         {
-            if (error) *error = MXFileStoreLocalDataError(@"Invalid entry in MXFileStore outgoing archive", nil);
+            if (error) *error = MXFileStoreCorruptArchiveError(@"Invalid entry in MXFileStore outgoing archive", nil);
             return nil;
         }
     }

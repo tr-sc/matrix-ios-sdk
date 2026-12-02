@@ -21,7 +21,7 @@
 
 #import "MXFileRoomStore.h"
 
-/// Current on-disk MXFileStore format version; used by migrations that create compatible store metadata.
+/// Версия формата MXFileStore на диске. Миграции используют её при записи метаданных.
 FOUNDATION_EXPORT NSUInteger const MXFileStoreCurrentVersion;
 
 NS_ASSUME_NONNULL_BEGIN
