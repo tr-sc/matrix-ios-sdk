@@ -27,6 +27,8 @@ typedef NS_ERROR_ENUM(MXSQLiteErrorDomain, MXSQLiteErrorCode)
     MXSQLiteErrorSchema,
     /// База закрыта.
     MXSQLiteErrorClosed,
+    /// При откате не удалось прочитать черновики или исходящие из SQLite.
+    MXSQLiteErrorRollbackRead,
 };
 
 /// Код результата SQLite (`NSNumber`) в `userInfo` ошибок `MXSQLiteErrorStatementFailed` и `MXSQLiteErrorOpenFailed`.
@@ -152,6 +154,9 @@ typedef BOOL (^MXSQLiteWriteBody)(MXSQLiteConnection *connection, NSError **erro
 
 /// То же синхронно. Нельзя звать с очереди писателя (assert) — используйте соединение, которое уже есть.
 - (BOOL)writeSync:(MXSQLiteWriteBody NS_NOESCAPE)body error:(NSError **)error;
+
+/// Коммит с синхронизацией WAL для переноса данных, после которого можно удалить исходную копию.
+- (BOOL)writeDurablySync:(MXSQLiteWriteBody NS_NOESCAPE)body error:(NSError **)error;
 
 /// Выполнить блок на очереди писателя без транзакции (схема, PRAGMA, чекпойнт). Синхронно.
 - (BOOL)withWriter:(BOOL (^NS_NOESCAPE)(MXSQLiteConnection *connection, NSError **error))body error:(NSError **)error;

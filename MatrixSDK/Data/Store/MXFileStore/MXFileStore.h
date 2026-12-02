@@ -194,4 +194,21 @@ typedef NS_OPTIONS(NSInteger, MXFileStorePreloadOptions)
 
 @end
 
+@interface MXFileStore (LocalDataMigration)
+
++ (NSURL *)accountFolderURLForUserId:(NSString *)userId;
++ (nullable NSArray<NSURL *> *)localDataRoomDirectoriesAtURL:(NSURL *)fileStoreURL error:(NSError **)error;
++ (nullable NSAttributedString *)localDraftInRoomAtURL:(NSURL *)roomURL error:(NSError **)error;
++ (nullable NSArray<MXEvent *> *)localOutgoingMessagesInRoomAtURL:(NSURL *)roomURL error:(NSError **)error;
+
+/// Записать локальные данные перед открытием MXFileStore. Успех подтверждает синхронизацию файлов и каталогов.
++ (BOOL)persistLocalDataForRollbackAtURL:(NSURL *)fileStoreURL
+                            credentials:(MXCredentials *)credentials
+                                 drafts:(NSDictionary<NSString *, NSAttributedString *> *)drafts
+                               outgoing:(NSDictionary<NSString *, NSArray<MXEvent *> *> *)outgoing
+                      replaceLegacyData:(BOOL)replaceLegacyData
+                                  error:(NSError **)error;
+
+@end
+
 NS_ASSUME_NONNULL_END

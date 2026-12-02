@@ -86,6 +86,10 @@ static NSString *const kColumnDraft = @"draft";
         return nil;
     }
     MXEvent *event = [MXEvent modelFromJSON:dictionary];
+    if (!event)
+    {
+        return nil;
+    }
     NSDictionary *clearDictionary = MXSQLiteJSONObject(clear);
     if ([clearDictionary isKindOfClass:NSDictionary.class])
     {

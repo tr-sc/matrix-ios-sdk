@@ -41,7 +41,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (MXSQLiteLegacyImportResult *)importFromFileStoreAtURL:(NSURL *)fileStoreURL intoStore:(MXSQLiteStore *)store
     NS_SWIFT_NAME(importFromFileStore(at:into:));
 
-/// Экспортировать локальные черновики и исходящие сообщения обратно в MXFileStore перед откатом флага.
+/// Выгрузить закоммиченные черновики и исходящие в MXFileStore. Успех означает, что файлы и каталоги синхронизированы.
 + (BOOL)exportLocalOnlyDataFromStore:(MXSQLiteStore *)store
                      toFileStoreAtURL:(NSURL *)fileStoreURL
                           credentials:(MXCredentials *)credentials

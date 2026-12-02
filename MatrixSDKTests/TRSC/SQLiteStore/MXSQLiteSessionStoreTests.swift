@@ -23,7 +23,7 @@ final class MXSQLiteSessionStoreTests: XCTestCase {
 
     override func tearDown() {
         sandbox.remove()
-        try? FileManager.default.removeItem(at: MXSQLiteLegacyImport.fileStoreURL(forUserId: userId))
+        MXSQLiteSessionStore.clearOpenFailure(forUserId: userId)
         super.tearDown()
     }
 
@@ -137,11 +137,74 @@ final class MXSQLiteSessionStoreTests: XCTestCase {
         store.close()
         XCTAssertTrue(MXSQLiteStore.hasDatabase(forUserId: userId, rootDirectory: sandbox.directory))
 
-        XCTAssertTrue(MXSQLiteSessionStore.deactivate(for: credentials, rootDirectory: sandbox.directory, keyProvider: sandbox.keys))
+        try MXSQLiteSessionStore.deactivate(for: credentials, rootDirectory: sandbox.directory,
+                                             keyProvider: sandbox.keys, legacyFileStoreURL: legacy)
 
         XCTAssertFalse(MXSQLiteStore.hasDatabase(forUserId: userId, rootDirectory: sandbox.directory))
         let identifier = MXSQLiteStore.keyIdentifier(forUserId: userId)
         XCTAssertThrowsError(try sandbox.keys.keyMaterial(forIdentifier: identifier, create: false), "ключ удалён")
+    }
+
+    func testDeactivationWithEmptyUserIdIsANoOp() {
+        let empty = MXCredentials(homeServer: "https://example.org", userId: "", accessToken: "token")
+        XCTAssertTrue(MXSQLiteSessionStore.deactivate(for: empty, rootDirectory: sandbox.directory, keyProvider: sandbox.keys))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+    }
+
+    func testUnreadableSQLiteDataKeepsDatabaseAndKey() throws {
+        let store = makeStore()
+        try open(store)
+        store.storePartialAttributedTextMessage(forRoom: roomA, partialAttributedTextMessage: NSAttributedString(string: "draft"))
+        store.flush()
+        try XCTUnwrap(store.database).exec("UPDATE room SET draft = X'FF'")
+        store.close()
+
+        XCTAssertThrowsError(try MXSQLiteSessionStore.deactivate(for: credentials, rootDirectory: sandbox.directory,
+                                                                  keyProvider: sandbox.keys, legacyFileStoreURL: legacy)) { error in
+            XCTAssertEqual((error as NSError).code, MXSQLiteDeactivationError.Code.unreadable.rawValue)
+        }
+        XCTAssertTrue(MXSQLiteStore.hasDatabase(forUserId: userId, rootDirectory: sandbox.directory))
+        XCTAssertNoThrow(try sandbox.keys.keyMaterial(forIdentifier: MXSQLiteStore.keyIdentifier(forUserId: userId), create: false))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+    }
+
+    func testInterruptedRollbackKeepsSQLiteUntilAllFilesAreDurable() throws {
+        let store = makeStore()
+        try open(store)
+        store.storePartialAttributedTextMessage(forRoom: roomA, partialAttributedTextMessage: NSAttributedString(string: "draft"))
+        store.close()
+
+        let metadata = legacy.appendingPathComponent("MXFileStore", isDirectory: true)
+        try FileManager.default.createDirectory(at: metadata, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try MXSQLiteSessionStore.deactivate(for: credentials, rootDirectory: sandbox.directory,
+                                                                  keyProvider: sandbox.keys, legacyFileStoreURL: legacy)) { error in
+            XCTAssertEqual((error as NSError).code, MXSQLiteDeactivationError.Code.exportFailed.rawValue)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: legacy.appendingPathComponent("rooms/\(roomA)/messages").path))
+        XCTAssertTrue(MXSQLiteStore.hasDatabase(forUserId: userId, rootDirectory: sandbox.directory))
+        XCTAssertNoThrow(try sandbox.keys.keyMaterial(forIdentifier: MXSQLiteStore.keyIdentifier(forUserId: userId), create: false))
+
+        try FileManager.default.removeItem(at: metadata)
+        try MXSQLiteSessionStore.deactivate(for: credentials, rootDirectory: sandbox.directory,
+                                             keyProvider: sandbox.keys, legacyFileStoreURL: legacy)
+        XCTAssertFalse(MXSQLiteStore.hasDatabase(forUserId: userId, rootDirectory: sandbox.directory))
+    }
+
+    func testLegacyImportFailureSurvivesSuccessfulRollback() throws {
+        let room = legacy.appendingPathComponent("rooms/\(roomA)", isDirectory: true)
+        try FileManager.default.createDirectory(at: room, withIntermediateDirectories: true)
+        try Data("corrupt archive".utf8).write(to: room.appendingPathComponent("messages"))
+        let store = makeStore()
+        XCTAssertThrowsError(try open(store))
+        store.close()
+        XCTAssertTrue(MXSQLiteSessionStore.hasOpenFailure(forUserId: userId))
+
+        try writeLegacyRoom(roomA, outgoing: [], draft: "restored")
+        try MXSQLiteSessionStore.deactivate(for: credentials, rootDirectory: sandbox.directory,
+                                             keyProvider: sandbox.keys, legacyFileStoreURL: legacy)
+        XCTAssertTrue(MXSQLiteSessionStore.hasOpenFailure(forUserId: userId))
+        MXSQLiteSessionStore.clearOpenFailure(forUserId: userId)
+        XCTAssertFalse(MXSQLiteSessionStore.hasOpenFailure(forUserId: userId))
     }
 
     func testFailedOpenIsRememberedSoTheNextLaunchFallsBack() throws {

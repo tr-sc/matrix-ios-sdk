@@ -8,25 +8,14 @@
 #import "MXEvent.h"
 #import "MXCredentials.h"
 #import "MXLog.h"
-#import "MXFileRoomStore.h"
-#import "MXFileRoomOutgoingMessagesStore.h"
 #import "MXFileStore.h"
-#import "MXFileStoreMetaData.h"
-#import "MXMemoryRoomOutgoingMessagesStore.h"
 #import "MXSQLiteCoding.h"
 #import "MXSQLiteDatabase.h"
+#import "MXSQLiteMetaStore.h"
+#import "MXSQLiteOutgoingStore.h"
+#import "MXSQLiteRoomRegistry.h"
 #import "MXSQLiteStore.h"
 #import "MXSQLiteStoreComponents.h"
-#import "MatrixSDKSwiftHeader.h"
-
-// Имена файлов MXFileStore (MXFileStore.m).
-static NSString *const kLegacyFolder = @"MXFileStore";
-static NSString *const kLegacyRoomsFolder = @"rooms";
-static NSString *const kLegacyBackupFolder = @"backup";
-static NSString *const kLegacyMessagesFile = @"messages";
-static NSString *const kLegacyOutgoingFile = @"outgoingMessages";
-static NSString *const kLegacyMetadataFile = @"MXFileStore";
-static NSString *const kLegacyDraftKey = @"partialAttributedTextMessage";
 
 static NSError *MXSQLiteLegacyImportMakeError(NSString *description, NSError *underlyingError)
 {
@@ -35,29 +24,24 @@ static NSError *MXSQLiteLegacyImportMakeError(NSString *description, NSError *un
     return [NSError errorWithDomain:MXSQLiteErrorDomain code:MXSQLiteErrorOpenFailed userInfo:userInfo];
 }
 
-/// Подменяет `MXFileRoomStore` при разархивировании: берёт только черновик, историю не трогает.
-@interface MXSQLiteLegacyDraftReader : NSObject <NSCoding>
-@property (nonatomic, nullable) NSAttributedString *draft;
-@end
-
-@implementation MXSQLiteLegacyDraftReader
-
-- (instancetype)initWithCoder:(NSCoder *)coder
+/// Маркер определяет судьбу исходной папки, поэтому читаем только закоммиченное значение.
+static NSNumber *MXSQLiteReadLegacyImportMarker(MXSQLiteConnection *connection, NSError **error)
 {
-    self = [super init];
-    if (self)
+    NSArray *rows = [connection query:@"SELECT value FROM meta WHERE key = ?1"
+                                 bind:^(MXSQLiteStatement *statement) {
+        [statement bindText:MXSQLiteMetaKeyLegacyImportDone at:1];
+    } row:^id(MXSQLiteStatement *statement) {
+        return MXSQLiteUnarchive([statement blobAt:0]) ?: NSNull.null;
+    } error:error];
+    if (!rows) return nil;
+    id marker = rows.firstObject ?: @NO;
+    if (![marker isKindOfClass:NSNumber.class])
     {
-        id draft = [coder decodeObjectForKey:kLegacyDraftKey];
-        _draft = [draft isKindOfClass:NSAttributedString.class] ? draft : nil;
+        if (error) *error = MXSQLiteLegacyImportMakeError(@"Invalid SQLite legacy import marker", nil);
+        return nil;
     }
-    return self;
+    return marker;
 }
-
-- (void)encodeWithCoder:(NSCoder *)coder
-{
-}
-
-@end
 
 @interface MXSQLiteLegacyImportResult ()
 @property (nonatomic, readwrite) BOOL skipped;
@@ -75,137 +59,77 @@ static NSError *MXSQLiteLegacyImportMakeError(NSString *description, NSError *un
 
 + (NSURL *)fileStoreURLForUserId:(NSString *)userId
 {
-    NSURL *container = [NSFileManager.defaultManager applicationGroupContainerURL];
-    if (!container)
-    {
-        container = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
-    }
-    return [[container URLByAppendingPathComponent:kLegacyFolder isDirectory:YES] URLByAppendingPathComponent:userId isDirectory:YES];
-}
-
-+ (NSAttributedString *)draftAtURL:(NSURL *)url error:(NSError **)error
-{
-    if (![NSFileManager.defaultManager fileExistsAtPath:url.path])
-    {
-        return nil;
-    }
-    NSError *readError;
-    NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:&readError];
-    if (!data)
-    {
-        if (error) *error = MXSQLiteLegacyImportMakeError(@"Cannot read legacy room messages archive", readError);
-        return nil;
-    }
-    @try
-    {
-        NSError *decodeError;
-        NSKeyedUnarchiver *unarchiver = [[NSKeyedUnarchiver alloc] initForReadingFromData:data error:&decodeError];
-        if (!unarchiver)
-        {
-            if (error) *error = MXSQLiteLegacyImportMakeError(@"Cannot decode legacy room messages archive", decodeError);
-            return nil;
-        }
-        unarchiver.requiresSecureCoding = NO;
-        [unarchiver setClass:MXSQLiteLegacyDraftReader.class forClassName:@"MXFileRoomStore"];
-        MXSQLiteLegacyDraftReader *reader = [unarchiver decodeObjectForKey:NSKeyedArchiveRootObjectKey];
-        [unarchiver finishDecoding];
-        if (![reader isKindOfClass:MXSQLiteLegacyDraftReader.class])
-        {
-            if (error) *error = MXSQLiteLegacyImportMakeError(@"Legacy room messages archive has an unexpected root object", nil);
-            return nil;
-        }
-        return reader.draft;
-    }
-    @catch (NSException *exception)
-    {
-        MXLogWarning(@"[MXSQLiteLegacyImport] Draft is unreadable: %@", exception.reason);
-        if (error) *error = MXSQLiteLegacyImportMakeError(@"Legacy room messages archive is unreadable", nil);
-        return nil;
-    }
-}
-
-+ (NSArray<MXEvent *> *)outgoingMessagesAtURL:(NSURL *)url error:(NSError **)error
-{
-    if (![NSFileManager.defaultManager fileExistsAtPath:url.path])
-    {
-        return nil;
-    }
-    NSError *readError;
-    NSData *data = [NSData dataWithContentsOfURL:url options:0 error:&readError];
-    if (!data)
-    {
-        if (error) *error = MXSQLiteLegacyImportMakeError(@"Cannot read legacy outgoing messages archive", readError);
-        return nil;
-    }
-    MXMemoryRoomOutgoingMessagesStore *store = MXSQLiteUnarchive(data);
-    if (![store isKindOfClass:MXMemoryRoomOutgoingMessagesStore.class])
-    {
-        if (error) *error = MXSQLiteLegacyImportMakeError(@"Legacy outgoing messages archive is unreadable", nil);
-        return nil;
-    }
-    NSMutableArray<MXEvent *> *events = [NSMutableArray array];
-    for (id event in store.outgoingMessages)
-    {
-        if ([event isKindOfClass:MXEvent.class] && [event eventId])
-        {
-            [events addObject:event];
-        }
-    }
-    return events;
+    return [MXFileStore accountFolderURLForUserId:userId];
 }
 
 + (MXSQLiteLegacyImportResult *)importFromFileStoreAtURL:(NSURL *)fileStoreURL intoStore:(MXSQLiteStore *)store
 {
     MXSQLiteLegacyImportResult *result = [MXSQLiteLegacyImportResult new];
-    id<MXSQLiteMetaStoring, MXSQLiteOutgoingStoring> components = (id<MXSQLiteMetaStoring, MXSQLiteOutgoingStoring>)store;
-    if (components.legacyFileStoreImported)
+    MXSQLiteDatabase *database = store.database;
+    if (!database || store.readOnly || store.extensionMode)
+    {
+        result.skipped = YES;
+        result.error = MXSQLiteLegacyImportMakeError(@"SQLite store is not writable for legacy import", nil);
+        return result;
+    }
+
+    __block NSError *markerError;
+    NSNumber *marker = [database read:^id(MXSQLiteConnection *connection) {
+        return MXSQLiteReadLegacyImportMarker(connection, &markerError);
+    }];
+    if (!marker)
+    {
+        result.error = markerError ?: MXSQLiteLegacyImportMakeError(@"Cannot read SQLite legacy import marker", nil);
+        return result;
+    }
+    if (marker.boolValue)
     {
         result.skipped = YES;
         result.succeeded = YES;
         return result;
     }
-    if (!store.database || store.readOnly)
-    {
-        result.skipped = YES;
-        result.error = [NSError errorWithDomain:MXSQLiteErrorDomain code:MXSQLiteErrorClosed
-                                       userInfo:@{NSLocalizedDescriptionKey: @"SQLite store is not writable for legacy import"}];
-        return result;
-    }
 
-    NSURL *roomsURL = [fileStoreURL URLByAppendingPathComponent:kLegacyRoomsFolder isDirectory:YES];
+    // Временные компоненты собирают только данные импорта. Откат не оставляет их в накладке открытого стора.
+    MXSQLiteStoreContext *context = [[MXSQLiteStoreContext alloc] initWithRooms:[MXSQLiteRoomRegistry new]];
+    context.database = database;
+    MXSQLiteOutgoingStore *outgoingComponent = [[MXSQLiteOutgoingStore alloc] initWithContext:context];
+    MXSQLiteMetaStore *metaComponent = [[MXSQLiteMetaStore alloc] initWithContext:context];
+
     NSError *enumerationError;
-    NSArray<NSURL *> *roomURLs = [NSFileManager.defaultManager contentsOfDirectoryAtURL:roomsURL
-                                                            includingPropertiesForKeys:nil
-                                                                               options:NSDirectoryEnumerationSkipsHiddenFiles
-                                                                                 error:&enumerationError];
-    if (!roomURLs && enumerationError && !(enumerationError.code == NSFileReadNoSuchFileError
-                                            && [enumerationError.domain isEqualToString:NSCocoaErrorDomain]))
+    NSArray<NSURL *> *roomURLs = [MXFileStore localDataRoomDirectoriesAtURL:fileStoreURL error:&enumerationError];
+    if (!roomURLs)
     {
-        result.error = MXSQLiteLegacyImportMakeError(@"Cannot enumerate legacy MXFileStore rooms", enumerationError);
+        result.error = enumerationError ?: MXSQLiteLegacyImportMakeError(@"Cannot enumerate MXFileStore rooms", nil);
         return result;
     }
     CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
-    for (NSURL *roomURL in roomURLs ?: @[])
+    NSUInteger outgoingCount = 0;
+    NSUInteger draftCount = 0;
+    NSUInteger roomCount = 0;
+    for (NSURL *roomURL in roomURLs)
     {
         @autoreleasepool
         {
             NSString *roomId = roomURL.lastPathComponent;
             NSError *archiveError = nil;
-            NSArray<MXEvent *> *outgoing = [self outgoingMessagesAtURL:[roomURL URLByAppendingPathComponent:kLegacyOutgoingFile]
-                                                                  error:&archiveError];
+            NSArray<MXEvent *> *outgoing = [MXFileStore localOutgoingMessagesInRoomAtURL:roomURL error:&archiveError];
             if (archiveError)
             {
                 result.error = archiveError;
                 return result;
             }
-            outgoing = outgoing ?: @[];
             for (MXEvent *event in outgoing)
             {
-                [components storeOutgoingMessageForRoom:roomId outgoingMessage:event];
+                if (!MXSQLiteJSONData(event.JSONDictionary)
+                    || (event.isEncrypted && event.clearEvent && !MXSQLiteJSONData(event.clearEvent.JSONDictionary)))
+                {
+                    result.error = MXSQLiteLegacyImportMakeError(@"Cannot encode legacy outgoing event for SQLite", nil);
+                    return result;
+                }
+                [outgoingComponent storeOutgoingMessageForRoom:roomId outgoingMessage:event];
             }
             archiveError = nil;
-            NSAttributedString *draft = [self draftAtURL:[roomURL URLByAppendingPathComponent:kLegacyMessagesFile]
-                                                    error:&archiveError];
+            NSAttributedString *draft = [MXFileStore localDraftInRoomAtURL:roomURL error:&archiveError];
             if (archiveError)
             {
                 result.error = archiveError;
@@ -213,139 +137,48 @@ static NSError *MXSQLiteLegacyImportMakeError(NSString *description, NSError *un
             }
             if (draft.length)
             {
-                [components storePartialAttributedTextMessageForRoom:roomId partialAttributedTextMessage:draft];
+                if (!MXSQLiteArchive(draft))
+                {
+                    result.error = MXSQLiteLegacyImportMakeError(@"Cannot encode legacy draft for SQLite", nil);
+                    return result;
+                }
+                [outgoingComponent storePartialAttributedTextMessageForRoom:roomId partialAttributedTextMessage:draft];
             }
-            result.outgoingCount += outgoing.count;
-            result.draftCount += draft.length ? 1 : 0;
-            result.roomCount += (outgoing.count || draft.length) ? 1 : 0;
+            outgoingCount += outgoing.count;
+            draftCount += draft.length ? 1 : 0;
+            roomCount += (outgoing.count || draft.length) ? 1 : 0;
         }
     }
-    // Отметка в той же транзакции: перенос или целиком, или повторится при следующем переключении.
-    components.legacyFileStoreImported = YES;
-    NSError *flushError;
-    if (![store flushWithError:&flushError])
-    {
-        result.error = flushError;
-        if (!result.error)
+    metaComponent.legacyFileStoreImported = YES;
+    MXSQLiteCommitBody writeOutgoing = [outgoingComponent takePendingWrites];
+    MXSQLiteCommitBody writeMarker = [metaComponent takePendingWrites];
+    NSError *writeError;
+    if (![database writeDurablySync:^BOOL(MXSQLiteConnection *connection, NSError **error) {
+        NSNumber *currentMarker = MXSQLiteReadLegacyImportMarker(connection, error);
+        if (!currentMarker) return NO;
+        if (currentMarker.boolValue)
         {
-            result.error = [NSError errorWithDomain:MXSQLiteErrorDomain code:MXSQLiteErrorOpenFailed
-                                           userInfo:@{NSLocalizedDescriptionKey: @"Legacy import transaction failed"}];
+            result.skipped = YES;
+            return YES;
         }
+        MXSQLiteCommitContext *commit = [MXSQLiteCommitContext new];
+        return (!writeOutgoing || writeOutgoing(connection, commit, error)) && writeMarker(connection, commit, error);
+    } error:&writeError])
+    {
+        result.error = writeError ?: MXSQLiteLegacyImportMakeError(@"Legacy import transaction failed", nil);
         return result;
     }
     result.succeeded = YES;
+    if (!result.skipped)
+    {
+        result.outgoingCount = outgoingCount;
+        result.draftCount = draftCount;
+        result.roomCount = roomCount;
+    }
 
     MXLogDebug(@"[MXSQLiteLegacyImport] Imported %tu outgoing and %tu drafts of %tu rooms in %.0f ms",
                result.outgoingCount, result.draftCount, result.roomCount, (CFAbsoluteTimeGetCurrent() - start) * 1000);
     return result;
-}
-
-+ (MXFileRoomStore *)existingRoomStoreAtURL:(NSURL *)url error:(NSError **)error
-{
-    if (![NSFileManager.defaultManager fileExistsAtPath:url.path]) return nil;
-    NSError *readError;
-    NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:&readError];
-    if (!data)
-    {
-        if (error) *error = MXSQLiteLegacyImportMakeError(@"Cannot read MXFileStore room archive during rollback", readError);
-        return nil;
-    }
-    @try
-    {
-        NSError *decodeError;
-        NSKeyedUnarchiver *unarchiver = [[NSKeyedUnarchiver alloc] initForReadingFromData:data error:&decodeError];
-        if (!unarchiver)
-        {
-            if (error) *error = MXSQLiteLegacyImportMakeError(@"Cannot decode MXFileStore room archive during rollback", decodeError);
-            return nil;
-        }
-        unarchiver.requiresSecureCoding = NO;
-        id decoded = [unarchiver decodeObjectForKey:NSKeyedArchiveRootObjectKey];
-        [unarchiver finishDecoding];
-        if (![decoded isKindOfClass:MXFileRoomStore.class])
-        {
-            if (error) *error = MXSQLiteLegacyImportMakeError(@"MXFileStore room archive has an unexpected root object", nil);
-            return nil;
-        }
-        return decoded;
-    }
-    @catch (NSException *exception)
-    {
-        MXLogWarning(@"[MXSQLiteLegacyImport] Existing MXFileStore room archive is unreadable during rollback: %@", exception.reason);
-        if (error) *error = MXSQLiteLegacyImportMakeError(@"MXFileStore room archive is unreadable during rollback", nil);
-        return nil;
-    }
-}
-
-+ (MXFileRoomOutgoingMessagesStore *)existingOutgoingStoreAtURL:(NSURL *)url error:(NSError **)error
-{
-    if (![NSFileManager.defaultManager fileExistsAtPath:url.path]) return nil;
-    NSError *readError;
-    NSData *data = [NSData dataWithContentsOfURL:url options:0 error:&readError];
-    if (!data)
-    {
-        if (error) *error = MXSQLiteLegacyImportMakeError(@"Cannot read MXFileStore outgoing archive during rollback", readError);
-        return nil;
-    }
-    id decoded = MXSQLiteUnarchive(data);
-    if (![decoded isKindOfClass:MXFileRoomOutgoingMessagesStore.class])
-    {
-        if (error) *error = MXSQLiteLegacyImportMakeError(@"MXFileStore outgoing archive is unreadable during rollback", nil);
-        return nil;
-    }
-    return decoded;
-}
-
-+ (BOOL)writeRollbackMetadataAtURL:(NSURL *)fileStoreURL credentials:(MXCredentials *)credentials error:(NSError **)error
-{
-    NSURL *metadataURL = [fileStoreURL URLByAppendingPathComponent:kLegacyMetadataFile];
-    MXFileStoreMetaData *metadata = nil;
-    if ([NSFileManager.defaultManager fileExistsAtPath:metadataURL.path])
-    {
-        NSError *readError;
-        NSData *data = [NSData dataWithContentsOfURL:metadataURL options:NSDataReadingMappedIfSafe error:&readError];
-        if (!data)
-        {
-            if (error) *error = MXSQLiteLegacyImportMakeError(@"Cannot read MXFileStore metadata during rollback", readError);
-            return NO;
-        }
-        @try
-        {
-            NSKeyedUnarchiver *unarchiver = [[NSKeyedUnarchiver alloc] initForReadingFromData:data error:&readError];
-            if (unarchiver)
-            {
-                unarchiver.requiresSecureCoding = NO;
-                id decoded = [unarchiver decodeObjectForKey:NSKeyedArchiveRootObjectKey];
-                [unarchiver finishDecoding];
-                if ([decoded isKindOfClass:MXFileStoreMetaData.class]) metadata = decoded;
-            }
-        }
-        @catch (NSException *exception)
-        {
-            MXLogWarning(@"[MXSQLiteLegacyImport] Existing MXFileStore metadata is unreadable during rollback: %@", exception.reason);
-        }
-        if (!metadata)
-        {
-            if (error) *error = MXSQLiteLegacyImportMakeError(@"MXFileStore metadata is unreadable during rollback", readError);
-            return NO;
-        }
-    }
-    if (!metadata) metadata = [MXFileStoreMetaData new];
-    metadata.homeServer = credentials.homeServer;
-    metadata.userId = credentials.userId;
-    metadata.version = MXFileStoreCurrentVersion;
-    // This explicit metadata bit prevents MXFileStore's missing-token recovery from deleting the
-    // exported local-only files, without pretending that an empty string is a valid sync token.
-    metadata.eventStreamToken = nil;
-    metadata.preserveLocalDataWithoutSyncToken = YES;
-    NSError *writeError;
-    NSData *archive = [NSKeyedArchiver archivedDataWithRootObject:metadata requiringSecureCoding:NO error:&writeError];
-    if (!archive || ![archive writeToURL:metadataURL options:NSDataWritingAtomic error:&writeError])
-    {
-        if (error) *error = writeError ?: MXSQLiteLegacyImportMakeError(@"Cannot archive MXFileStore rollback metadata", nil);
-        return NO;
-    }
-    return YES;
 }
 
 + (BOOL)exportLocalOnlyDataFromStore:(MXSQLiteStore *)store
@@ -353,157 +186,72 @@ static NSError *MXSQLiteLegacyImportMakeError(NSString *description, NSError *un
                         credentials:(MXCredentials *)credentials
                               error:(NSError **)error
 {
-    // Export is read-only: deactivation opens the existing database read-only so a failed rollback
-    // can never trigger the normal writer's corrupt-database recreation path.
-    if (!store.database)
-    {
-        if (error) *error = [NSError errorWithDomain:MXSQLiteErrorDomain code:MXSQLiteErrorClosed
-                                           userInfo:@{NSLocalizedDescriptionKey: @"SQLite store is not open for rollback export"}];
-        return NO;
-    }
-
-    NSFileManager *fileManager = NSFileManager.defaultManager;
-    NSURL *roomsURL = [fileStoreURL URLByAppendingPathComponent:kLegacyRoomsFolder isDirectory:YES];
-    NSError *writeError;
-    if (![fileManager createDirectoryAtURL:roomsURL withIntermediateDirectories:YES attributes:nil error:&writeError])
-    {
-        if (error) *error = writeError;
-        return NO;
-    }
-
-    NSError *enumerationError;
-    NSArray<NSURL *> *legacyRoomURLs = [fileManager contentsOfDirectoryAtURL:roomsURL includingPropertiesForKeys:nil
-                                                                     options:NSDirectoryEnumerationSkipsHiddenFiles error:&enumerationError];
-    if (!legacyRoomURLs && enumerationError && !(enumerationError.code == NSFileReadNoSuchFileError
-                                                  && [enumerationError.domain isEqualToString:NSCocoaErrorDomain]))
-    {
-        if (error) *error = MXSQLiteLegacyImportMakeError(@"Cannot enumerate MXFileStore rooms during rollback", enumerationError);
-        return NO;
-    }
-    NSMutableOrderedSet<NSString *> *roomIds = [NSMutableOrderedSet orderedSetWithArray:store.roomIds ?: @[]];
-    for (NSURL *roomURL in legacyRoomURLs ?: @[])
-    {
-        [roomIds addObject:roomURL.lastPathComponent];
-    }
-
-    id<MXSQLiteMetaStoring> meta = (id<MXSQLiteMetaStoring>)store;
-    BOOL legacyAlreadyImported = meta.legacyFileStoreImported;
-    NSURL *backupURL = [fileStoreURL URLByAppendingPathComponent:kLegacyBackupFolder isDirectory:YES];
-    if ([fileManager fileExistsAtPath:backupURL.path])
-    {
-        if (!legacyAlreadyImported)
-        {
-            if (error) *error = MXSQLiteLegacyImportMakeError(@"MXFileStore has an unfinished backup; refusing unsafe rollback", nil);
-            return NO;
-        }
-        // After a completed import SQLite is authoritative; an old file-store recovery backup
-        // would otherwise restore stale metadata and make MXFileStore delete the exported files.
-        if (![fileManager removeItemAtURL:backupURL error:&writeError])
-        {
-            if (error) *error = writeError;
-            return NO;
-        }
-    }
-    for (NSString *roomId in roomIds)
-    {
-        NSArray<MXEvent *> *sqliteOutgoing = [store outgoingMessagesInRoom:roomId] ?: @[];
-        NSAttributedString *sqliteDraft = [store partialAttributedTextMessageOfRoom:roomId];
-        NSURL *roomURL = [roomsURL URLByAppendingPathComponent:roomId isDirectory:YES];
-        NSURL *messagesURL = [roomURL URLByAppendingPathComponent:kLegacyMessagesFile];
-        NSURL *outgoingURL = [roomURL URLByAppendingPathComponent:kLegacyOutgoingFile];
-        BOOL hasExistingMessages = [fileManager fileExistsAtPath:messagesURL.path];
-        BOOL hasExistingOutgoing = [fileManager fileExistsAtPath:outgoingURL.path];
-
-        NSError *archiveError = nil;
-        MXFileRoomStore *roomStore = [self existingRoomStoreAtURL:messagesURL error:&archiveError];
-        if (archiveError)
-        {
-            if (error) *error = archiveError;
-            return NO;
-        }
-        if (sqliteDraft.length || (legacyAlreadyImported && hasExistingMessages))
-        {
-            if (![fileManager createDirectoryAtURL:roomURL withIntermediateDirectories:YES attributes:nil error:&writeError])
+    // Читаем только закоммиченные данные. Ошибка чтения отличается от пустой базы.
+    __block NSError *readError;
+    NSDictionary *snapshot = [store.database read:^id(MXSQLiteConnection *connection) {
+        NSNumber *marker = MXSQLiteReadLegacyImportMarker(connection, &readError);
+        if (!marker) return nil;
+        NSMutableDictionary<NSString *, NSAttributedString *> *drafts = [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSString *, NSMutableArray<MXEvent *> *> *outgoing = [NSMutableDictionary dictionary];
+        __block NSError *decodeError;
+        NSError *queryError;
+        NSArray *rows = [connection query:@"SELECT room_id, draft, NULL, NULL, NULL, NULL, NULL FROM room WHERE draft IS NOT NULL "
+                                          "UNION ALL SELECT r.room_id, NULL, o.local_id, o.sent_state, o.json, o.clear, o.created_ts "
+                                          "FROM outgoing o LEFT JOIN room r USING(rid) ORDER BY 1, 7, 3"
+                                     bind:nil row:^id(MXSQLiteStatement *statement) {
+            NSString *roomId = [statement textAt:0];
+            if (!roomId.length)
             {
-                if (error) *error = writeError;
-                return NO;
+                decodeError = MXSQLiteLegacyImportMakeError(@"Missing room ID in SQLite rollback data", nil);
+                return nil;
             }
-            if (!roomStore) roomStore = [MXFileRoomStore new];
-            if (sqliteDraft.length)
+            if (![statement isNullAt:1])
             {
-                roomStore.partialAttributedTextMessage = sqliteDraft;
+                id draft = MXSQLiteUnarchive([statement blobAt:1]);
+                if (![draft isKindOfClass:NSAttributedString.class])
+                {
+                    decodeError = MXSQLiteLegacyImportMakeError(@"Unreadable SQLite rollback draft", nil);
+                    return nil;
+                }
+                drafts[roomId] = draft;
             }
             else
             {
-                // SQLite is authoritative after a completed migration: do not resurrect a cleared draft.
-                roomStore.partialAttributedTextMessage = nil;
-            }
-            NSData *archive = [NSKeyedArchiver archivedDataWithRootObject:roomStore requiringSecureCoding:NO error:&writeError];
-            if (!archive || ![archive writeToURL:messagesURL options:NSDataWritingAtomic error:&writeError])
-            {
-                if (error) *error = writeError;
-                return NO;
-            }
-        }
-
-        archiveError = nil;
-        MXFileRoomOutgoingMessagesStore *outgoingStore = [self existingOutgoingStoreAtURL:outgoingURL error:&archiveError];
-        if (archiveError)
-        {
-            if (error) *error = archiveError;
-            return NO;
-        }
-        if (legacyAlreadyImported)
-        {
-            if (sqliteOutgoing.count)
-            {
-                outgoingStore = [MXFileRoomOutgoingMessagesStore new];
-                for (MXEvent *event in sqliteOutgoing) [outgoingStore storeOutgoingMessage:event];
-            }
-            else if (hasExistingOutgoing)
-            {
-                if (![fileManager removeItemAtURL:outgoingURL error:&writeError])
+                NSData *clear = [statement blobAt:5];
+                MXEvent *event = [MXSQLiteOutgoingStore eventWithJSON:[statement blobAt:4]
+                                                               clear:clear sentState:[statement int64At:3]];
+                if (!event.eventId.length || (clear && !event.clearEvent))
                 {
-                    if (error) *error = writeError;
-                    return NO;
+                    decodeError = MXSQLiteLegacyImportMakeError(@"Unreadable SQLite rollback outgoing event", nil);
+                    return nil;
                 }
-                outgoingStore = nil;
+                NSMutableArray *events = outgoing[roomId];
+                if (!events)
+                {
+                    events = [NSMutableArray array];
+                    outgoing[roomId] = events;
+                }
+                [events addObject:event];
             }
-        }
-        else if (sqliteOutgoing.count)
-        {
-            if (!outgoingStore) outgoingStore = [MXFileRoomOutgoingMessagesStore new];
-            NSMutableSet<NSString *> *existingIds = [NSMutableSet set];
-            for (MXEvent *event in outgoingStore.outgoingMessages)
-            {
-                if (event.eventId) [existingIds addObject:event.eventId];
-            }
-            for (MXEvent *event in sqliteOutgoing)
-            {
-                if (!event.eventId) continue;
-                if ([existingIds containsObject:event.eventId]) [outgoingStore removeOutgoingMessage:event.eventId];
-                [outgoingStore storeOutgoingMessage:event];
-                [existingIds addObject:event.eventId];
-            }
-        }
-        if (outgoingStore && (legacyAlreadyImported || sqliteOutgoing.count))
-        {
-            if (![fileManager createDirectoryAtURL:roomURL withIntermediateDirectories:YES attributes:nil error:&writeError])
-            {
-                if (error) *error = writeError;
-                return NO;
-            }
-            NSData *archive = [NSKeyedArchiver archivedDataWithRootObject:outgoingStore requiringSecureCoding:NO error:&writeError];
-            if (!archive || ![archive writeToURL:outgoingURL options:NSDataWritingAtomic error:&writeError])
-            {
-                if (error) *error = writeError;
-                return NO;
-            }
-        }
+            return nil;
+        } error:&queryError];
+        readError = queryError ?: decodeError;
+        return rows && !readError ? @{@"imported": marker, @"drafts": drafts, @"outgoing": outgoing} : nil;
+    }];
+    if (!snapshot)
+    {
+        if (error) *error = [NSError errorWithDomain:MXSQLiteErrorDomain code:MXSQLiteErrorRollbackRead
+                                           userInfo:@{NSLocalizedDescriptionKey: @"Cannot read SQLite local data for rollback",
+                                                      NSUnderlyingErrorKey: readError ?: MXSQLiteLegacyImportMakeError(@"SQLite database is unavailable", nil)}];
+        return NO;
     }
 
-    if (![self writeRollbackMetadataAtURL:fileStoreURL credentials:credentials error:error]) return NO;
-    return YES;
+    return [MXFileStore persistLocalDataForRollbackAtURL:fileStoreURL
+                                            credentials:credentials
+                                                 drafts:snapshot[@"drafts"]
+                                               outgoing:snapshot[@"outgoing"]
+                                      replaceLegacyData:[snapshot[@"imported"] boolValue]
+                                                  error:error];
 }
 
 @end

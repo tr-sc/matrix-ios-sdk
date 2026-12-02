@@ -126,7 +126,7 @@ final class MXSQLiteLegacyImportTests: XCTestCase {
         XCTAssertEqual(harness.count("SELECT COUNT(*) FROM meta WHERE key = 'legacy_import_done'"), 0)
     }
 
-    func testFailedFlushDoesNotMarkImportCompleteAndCanRetry() throws {
+    func testFailedImportTransactionCanRetryAfterReopen() throws {
         try writeLegacyRoom(roomA, outgoing: [echo("~retry", roomId: roomA)], draft: "retry draft")
         try harness.database.exec("CREATE TRIGGER reject_outgoing BEFORE INSERT ON outgoing BEGIN SELECT RAISE(ABORT, 'test failure'); END")
 
@@ -134,17 +134,37 @@ final class MXSQLiteLegacyImportTests: XCTestCase {
         XCTAssertFalse(failed.succeeded)
         XCTAssertNotNil(failed.error)
         XCTAssertEqual(harness.count("SELECT COUNT(*) FROM meta WHERE key = 'legacy_import_done'"), 0)
+        XCTAssertEqual(harness.store.outgoingMessages(inRoom: roomA)?.count, 0)
+        XCTAssertNil(harness.store.partialAttributedTextMessage(ofRoom: roomA))
 
         try harness.database.exec("DROP TRIGGER reject_outgoing")
+        try harness.reopen()
         let retried = MXSQLiteLegacyImport.importFromFileStore(at: legacy, into: harness.store)
         XCTAssertTrue(retried.succeeded)
-        XCTAssertEqual(harness.store.outgoingMessages(inRoom: roomA)?.compactMap(\.eventId), ["~retry"])
-        XCTAssertEqual(harness.store.partialAttributedTextMessage(ofRoom: roomA)?.string, "retry draft")
+        XCTAssertFalse(retried.skipped)
+        XCTAssertEqual(harness.count("SELECT COUNT(*) FROM meta WHERE key = 'legacy_import_done'"), 1)
+        XCTAssertEqual(harness.count("SELECT COUNT(*) FROM outgoing"), 1)
+        let reopened = try harness.reopen()
+        XCTAssertEqual(reopened.outgoingMessages(inRoom: roomA)?.compactMap(\.eventId), ["~retry"])
+        XCTAssertEqual(reopened.partialAttributedTextMessage(ofRoom: roomA)?.string, "retry draft")
+    }
+
+    func testReadOnlyStoreRejectsImportEvenWithCommittedMarker() throws {
+        XCTAssertTrue(MXSQLiteLegacyImport.importFromFileStore(at: legacy, into: harness.store).succeeded)
+        let reader = MXSQLiteStore(keyProvider: harness.sandbox.keys, rootDirectory: harness.sandbox.directory, readOnly: true)
+        try harness.open(reader)
+        defer { reader.close() }
+
+        let result = MXSQLiteLegacyImport.importFromFileStore(at: legacy, into: reader)
+        XCTAssertTrue(result.skipped)
+        XCTAssertFalse(result.succeeded)
+        XCTAssertNotNil(result.error)
     }
 
     func testRollbackExportPreservesDraftAndOutgoingForFileStoreImport() throws {
         harness.store.storeOutgoingMessage(forRoom: roomA, outgoingMessage: echo("~rollback", roomId: roomA))
         harness.store.storePartialAttributedTextMessage(forRoom: roomA, partialAttributedTextMessage: NSAttributedString(string: "rollback draft"))
+        harness.commit()
 
         XCTAssertNoThrow(try MXSQLiteLegacyImport.exportLocalOnlyData(from: harness.store, toFileStoreAt: legacy, credentials: harness.credentials))
 
@@ -154,6 +174,16 @@ final class MXSQLiteLegacyImportTests: XCTestCase {
         XCTAssertTrue(imported.succeeded)
         XCTAssertEqual(destination.store.outgoingMessages(inRoom: roomA)?.compactMap(\.eventId), ["~rollback"])
         XCTAssertEqual(destination.store.partialAttributedTextMessage(ofRoom: roomA)?.string, "rollback draft")
+    }
+
+    func testRollbackExportReportsSQLiteQueryFailureBeforeWritingFiles() throws {
+        try harness.database.exec("ALTER TABLE outgoing RENAME TO unavailable_outgoing")
+
+        XCTAssertThrowsError(try MXSQLiteLegacyImport.exportLocalOnlyData(from: harness.store, toFileStoreAt: legacy,
+                                                                         credentials: harness.credentials)) { error in
+            XCTAssertEqual((error as NSError).code, MXSQLiteError.Code.rollbackRead.rawValue)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
     }
 
     func testRollbackReconcilesClearedLocalDataWhenLegacyFolderSurvives() throws {
@@ -208,8 +238,15 @@ final class MXSQLiteLegacyImportTests: XCTestCase {
         try? FileManager.default.removeItem(at: fileStoreURL)
         defer { try? FileManager.default.removeItem(at: fileStoreURL) }
 
-        harness.store.storePartialAttributedTextMessage(forRoom: roomA, partialAttributedTextMessage: NSAttributedString(string: "survives startup"))
-        XCTAssertNoThrow(try MXSQLiteLegacyImport.exportLocalOnlyData(from: harness.store, toFileStoreAt: fileStoreURL, credentials: credentials))
+        let sandbox = MXSQLiteTestSandbox(name)
+        defer { sandbox.remove() }
+        let sqlite = MXSQLiteStore(keyProvider: sandbox.keys, rootDirectory: sandbox.directory, readOnly: false)
+        try sqlite.openSynchronously(with: credentials)
+        sqlite.storePartialAttributedTextMessage(forRoom: roomA, partialAttributedTextMessage: NSAttributedString(string: "survives startup"))
+        sqlite.storeOutgoingMessage(forRoom: roomA, outgoingMessage: echo("~rollback", roomId: roomA))
+        sqlite.close()
+        XCTAssertNoThrow(try MXSQLiteSessionStore.deactivate(for: credentials, rootDirectory: sandbox.directory,
+                                                             keyProvider: sandbox.keys, legacyFileStoreURL: fileStoreURL))
         let draftFile = fileStoreURL.appendingPathComponent("rooms/\(roomA)/messages")
         XCTAssertTrue(FileManager.default.fileExists(atPath: draftFile.path))
         XCTAssertNotNil(NSKeyedUnarchiver.unarchiveObject(withFile: fileStoreURL.appendingPathComponent("MXFileStore").path))
@@ -223,6 +260,10 @@ final class MXSQLiteLegacyImportTests: XCTestCase {
         wait(for: [open], timeout: 10)
         XCTAssertNil(fileStore.eventStreamToken, "rollback metadata must not invent a classic /sync token")
         XCTAssertTrue(FileManager.default.fileExists(atPath: draftFile.path), "MXFileStore startup must retain the exported draft archive")
+        XCTAssertEqual(fileStore.partialAttributedTextMessage(ofRoom: roomA)?.string, "survives startup")
+        XCTAssertEqual(fileStore.outgoingMessages(inRoom: roomA)?.compactMap(\.eventId), ["~rollback"])
+        XCTAssertEqual(try fileStoreURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+        XCTAssertFalse(MXSQLiteStore.hasDatabase(forUserId: userId, rootDirectory: sandbox.directory))
 
         let metadata = try XCTUnwrap(fileStore.value(forKey: "metaData") as? NSObject)
         XCTAssertEqual((metadata.value(forKey: "preserveLocalDataWithoutSyncToken") as? NSNumber)?.boolValue, true)
