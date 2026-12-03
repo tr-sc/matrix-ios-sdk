@@ -30,7 +30,13 @@
 #import "MXFileRoomSummaryStore.h"
 #import "MXSlidingSync.h"
 
-static NSUInteger const kMXFileVersion = 83;    // Check getUnreadRoomFromStore if you update this value. Delete this comment after
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/param.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+NSUInteger const MXFileStoreCurrentVersion = 83;    // Check getUnreadRoomFromStore if you update this value. Delete this comment after
 
 static NSString *const kMXFileStoreFolder = @"MXFileStore";
 static NSString *const kMXFileStoreMedaDataFile = @"MXFileStore";
@@ -51,6 +57,17 @@ static NSString *const kMXFileStoreRoomUnreadRoomsFile = @"unreadRooms";
 static NSString *const kMXFileStoreRoomThreadedReadReceiptsFile = @"threadedReadReceipts";
 
 static NSUInteger preloadOptions;
+static NSString *const kMXFileStoreLocalDataErrorDomain = @"MXFileStoreLocalDataError";
+static NSInteger const kMXFileStoreCorruptArchive = 2;
+
+static BOOL MXFileStoreWriteLocalArchive(id object, NSURL *url, NSError **error);
+static BOOL MXFileStoreSyncPath(NSURL *url, NSError **error);
+
+@interface MXFileStore (ArchiveReading)
++ (id)readLocalArchiveAtURL:(NSURL *)url rootClass:(Class)rootClass substituteFor:(nullable Class)substitutedClass
+                      error:(NSError **)error;
++ (MXMemoryRoomOutgoingMessagesStore *)readOutgoingArchiveAtURL:(NSURL *)url error:(NSError **)error;
+@end
 
 @interface MXFileStore ()
 {
@@ -235,7 +252,7 @@ static NSUInteger preloadOptions;
             [self checkStorageValidity];
             
             // Check store version
-            if (self->metaData && kMXFileVersion != self->metaData.version)
+            if (self->metaData && MXFileStoreCurrentVersion != self->metaData.version)
             {
                 MXLogDebug(@"[MXFileStore] New MXFileStore version detected");
 
@@ -246,6 +263,20 @@ static NSUInteger preloadOptions;
                 }
 
                 [self deleteAllData];
+            }
+
+            // Без позиции синка сервер пришлёт начальный снимок. Сохраняем локальные изменения.
+            if (self->metaData && !self.eventStreamToken.length && !MXSlidingSyncHasPersistedPosition(self->credentials))
+            {
+                NSError *error;
+                if (![self clearSyncCachePreservingLocalDataWithError:&error])
+                {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [backgroundTask stop];
+                        if (failure) failure(error);
+                    });
+                    return;
+                }
             }
 
             // If metaData is still defined, we can load rooms data
@@ -285,7 +316,7 @@ static NSUInteger preloadOptions;
                 self->metaData = [[MXFileStoreMetaData alloc] init];
                 self->metaData.homeServer = [self->credentials.homeServer copy];
                 self->metaData.userId = [self->credentials.userId copy];
-                self->metaData.version = kMXFileVersion;
+                self->metaData.version = MXFileStoreCurrentVersion;
                 self->metaDataHasChanged = YES;
                 [self saveMetaData];
             }
@@ -1126,90 +1157,35 @@ static NSUInteger preloadOptions;
 #pragma mark - Protected operations
 - (MXMemoryRoomStore*)getOrCreateRoomStore:(NSString*)roomId
 {
-    MXFileRoomStore *roomStore = (MXFileRoomStore *)roomStores[roomId];
-    if (nil == roomStore)
+    @synchronized (roomStores)
     {
-        //  This object is global, which means that we will be able to open only one room at a time.
-        //  A per-room lock might be better.
-        @synchronized (roomStores) {
-            NSString *roomFile = [self messagesFileForRoom:roomId forBackup:NO];
-            BOOL isMarkedForDeletion = [roomsToCommitForDeletion containsObject:roomId];
-            if (!isMarkedForDeletion && [[NSFileManager defaultManager] fileExistsAtPath:roomFile])
-            {
-                @try
-                {
-                    NSDate *startDate = [NSDate date];
-                    roomStore = [NSKeyedUnarchiver unarchiveObjectWithFile:roomFile];
-                    if ([NSThread isMainThread])
-                    {
-                        MXLogWarning(@"[MXFileStore] Loaded room messages of room: %@ in %.0fms, in main thread", roomId, [[NSDate date] timeIntervalSinceDate:startDate] * 1000);
-                    }
-                    self->roomStores[roomId] = roomStore;
-                }
-                @catch (NSException *exception)
-                {
-                    NSDictionary *logDetails = @{
-                        @"roomId": roomId ?: @"unknown",
-                        @"exception": exception ?: @"unknown"
-                    };
-                    MXLogErrorDetails(@"[MXFileStore] Warning: MXFileRoomStore file for room has been corrupted", logDetails);
-                    [self logFiles];
-                    [self deleteAllData];
-                }
-            }
-            else
-            {
-                // MXFileStore requires MXFileRoomStore objets
-                roomStore = [[MXFileRoomStore alloc] init];
-                self->roomStores[roomId] = roomStore;
-            }
+        MXFileRoomStore *roomStore = (MXFileRoomStore *)roomStores[roomId];
+        if (roomStore) return roomStore;
+        if (![roomsToCommitForDeletion containsObject:roomId])
+        {
+            NSError *error;
+            roomStore = [self loadRoomArchiveNamed:kMXFileStoreRoomMessagesFile inRoom:roomId error:&error];
+            if (error) return nil;
         }
+        roomStore = roomStore ?: [MXFileRoomStore new];
+        roomStores[roomId] = roomStore;
+        return roomStore;
     }
-    return roomStore;
 }
 
 - (MXMemoryRoomOutgoingMessagesStore *)getOrCreateRoomOutgoingMessagesStore:(NSString *)roomId
 {
-    MXMemoryRoomOutgoingMessagesStore *store = roomOutgoingMessagesStores[roomId];
-    if (nil == store)
+    @synchronized (roomOutgoingMessagesStores)
     {
-        //  This object is global, which means that we will be able to open only one room at a time.
-        //  A per-room lock might be better.
-        @synchronized (roomOutgoingMessagesStores) {
-            NSString *roomFile = [self outgoingMessagesFileForRoom:roomId forBackup:NO];
-            if ([[NSFileManager defaultManager] fileExistsAtPath:roomFile])
-            {
-                @try
-                {
-                    NSDate *startDate = [NSDate date];
-                    store = [NSKeyedUnarchiver unarchiveObjectWithFile:roomFile];
-                    if ([NSThread isMainThread])
-                    {
-                        MXLogWarning(@"[MXFileStore] Loaded outgoing messages of room: %@ in %.0fms, in main thread", roomId, [[NSDate date] timeIntervalSinceDate:startDate] * 1000);
-                    }
-                    self->roomOutgoingMessagesStores[roomId] = store;
-                }
-                @catch (NSException *exception)
-                {
-                    NSDictionary *logDetails = @{
-                        @"roomId": roomId ?: @"unknown",
-                        @"exception": exception ?: @"unknown"
-                    };
-                    MXLogErrorDetails(@"[MXFileStore] Warning: MXFileRoomOutgoingMessagesStore file for room as been corrupted", logDetails);
-                    [self logFiles];
-                    [self deleteAllData];
-                }
-            }
-            else
-            {
-                // MXFileStore requires MXFileRoomOutgoingMessagesStore objets
-                store = [MXFileRoomOutgoingMessagesStore new];
-                self->roomOutgoingMessagesStores[roomId] = store;
-            }
-        }
+        MXMemoryRoomOutgoingMessagesStore *store = roomOutgoingMessagesStores[roomId];
+        if (store) return store;
+        NSError *error;
+        store = [self loadRoomArchiveNamed:kMXFileStoreRoomOutgoingMessagesFile inRoom:roomId error:&error];
+        if (error) return nil;
+        store = store ?: [MXFileRoomOutgoingMessagesStore new];
+        roomOutgoingMessagesStores[roomId] = store;
+        return store;
     }
-    
-    return store;
 }
 
 - (RoomThreadedReceiptsStore*)getOrCreateRoomThreadedReceiptsStore:(NSString*)roomId
@@ -1365,20 +1341,7 @@ static NSUInteger preloadOptions;
         return;
     }
     
-    NSString *cachePath = nil;
-    
-    NSURL *sharedContainerURL = [[NSFileManager defaultManager] applicationGroupContainerURL];
-    if (sharedContainerURL)
-    {
-        cachePath = [sharedContainerURL path];
-    }
-    else
-    {
-        NSArray *cacheDirList = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
-        cachePath  = [cacheDirList objectAtIndex:0];
-    }
-    
-    storePath = [[cachePath stringByAppendingPathComponent:kMXFileStoreFolder] stringByAppendingPathComponent:credentials.userId];
+    storePath = [MXFileStore accountFolderURLForUserId:credentials.userId].path;
     storeRoomsPath = [storePath stringByAppendingPathComponent:kMXFileStoreRoomsFolder];
     storeUsersPath = [storePath stringByAppendingPathComponent:kMXFileStoreUsersFolder];
     storeGroupsPath = [storePath stringByAppendingPathComponent:kMXFileStoreGroupsFolder];
@@ -1645,41 +1608,17 @@ static NSUInteger preloadOptions;
 // Load the data store in files
 - (void)preloadRoomsMessages
 {
-    NSArray<NSString *> *roomIDs = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:storeRoomsPath error:nil];
-
+    NSArray<NSString *> *roomIDs = [NSFileManager.defaultManager contentsOfDirectoryAtPath:storeRoomsPath error:nil];
     NSDate *startDate = [NSDate date];
-
-    for (NSString *roomId in roomIDs)  {
-
-        NSString *roomFile = [self messagesFileForRoom:roomId forBackup:NO];
-
-        MXFileRoomStore *roomStore;
-        @try
-        {
-            roomStore = [NSKeyedUnarchiver unarchiveObjectWithFile:roomFile];
-        }
-        @catch (NSException *exception)
-        {
-            MXLogDebug(@"[MXFileStore] Warning: MXFileRoomStore file for room %@ has been corrupted. Exception: %@", roomId, exception);
-        }
-
+    for (NSString *roomId in roomIDs)
+    {
+        MXFileRoomStore *roomStore = [self loadRoomArchiveNamed:kMXFileStoreRoomMessagesFile inRoom:roomId error:nil];
         if (roomStore)
         {
-            //MXLogDebug(@"   - %@: %@", roomId, roomStore);
             roomStores[roomId] = roomStore;
         }
-        else
-        {
-            MXLogDebug(@"[MXFileStore] Warning: MXFileStore has been reset due to room file corruption. Room id: %@. File path: %@",
-                  roomId, roomFile);
-            
-            [self logFiles];
-            [self deleteAllData];
-            break;
-        }
     }
-
-    MXLogDebug(@"[MXFileStore] Loaded room messages of %tu rooms in %.0fms", roomStores.allKeys.count, [[NSDate date] timeIntervalSinceDate:startDate] * 1000);
+    MXLogDebug(@"[MXFileStore] Loaded room messages of %tu rooms in %.0fms", roomStores.count, -startDate.timeIntervalSinceNow * 1000);
 }
 
 - (void)saveRoomsMessages
@@ -2014,23 +1953,113 @@ static NSUInteger preloadOptions;
         [super setEventStreamToken:metaData.eventStreamToken];
         backupEventStreamToken = self.eventStreamToken;
     }
-    else if (metaData && MXSlidingSyncHasPersistedPosition(credentials))
+    else if (!metaData)
     {
-        // Sliding Sync intentionally never writes a classic /sync token.
-        // MXSession persists this account/device checkpoint only after the
-        // timeline store commit. Its absence from legacy metadata is valid.
-        // Do not copy the position into eventStreamToken: /sync cannot use it.
-        MXLogDebug(@"[MXFileStore] loadMetaData: retaining Sliding Sync store (committed position present)");
-    }
-    else
-    {
-        MXLogDebug(@"[MXFileStore] loadMetaData: sync checkpoint missing or invalid metadata; clear=%@", enableClearData ? @"YES" : @"NO");
+        MXLogDebug(@"[MXFileStore] loadMetaData: missing or invalid metadata; clear=%@", enableClearData ? @"YES" : @"NO");
         [self logFiles];
         if (enableClearData)
         {
             [self deleteAllData];
         }
     }
+}
+
+- (BOOL)quarantineCorruptArchiveNamed:(NSString *)name inRoomAtURL:(NSURL *)roomURL
+                            readError:(NSError *)readError error:(NSError **)error
+{
+    if (!readError) return YES;
+    if (![readError.domain isEqualToString:kMXFileStoreLocalDataErrorDomain] || readError.code != kMXFileStoreCorruptArchive)
+    {
+        if (error) *error = readError;
+        return NO;
+    }
+
+    NSString *quarantineRoot = [storePath stringByAppendingPathComponent:@"corruptArchives"];
+    NSString *quarantine = [quarantineRoot stringByAppendingPathComponent:roomURL.lastPathComponent];
+    NSFileManager *manager = NSFileManager.defaultManager;
+    if (![manager createDirectoryExcludedFromBackupAtPath:quarantine error:error]) return NO;
+    NSString *filename = [NSString stringWithFormat:@"%@-%@", NSUUID.UUID.UUIDString, name];
+    NSString *source = [roomURL.path stringByAppendingPathComponent:name];
+    if (![manager moveItemAtPath:source toPath:[quarantine stringByAppendingPathComponent:filename] error:error]) return NO;
+    MXLogWarning(@"[MXFileStore] Isolated corrupt %@ archive for room %@: %@", name, roomURL.lastPathComponent, readError);
+    return YES;
+}
+
+- (id)loadRoomArchiveNamed:(NSString *)name inRoom:(NSString *)roomId error:(NSError **)error
+{
+    NSString *roomPath = [self folderForRoom:roomId forBackup:NO];
+    if (!roomPath.length) return nil;
+    NSURL *roomURL = [NSURL fileURLWithPath:roomPath isDirectory:YES];
+    NSURL *archiveURL = [roomURL URLByAppendingPathComponent:name];
+    NSError *readError;
+    NSDate *startDate = [NSDate date];
+    id archive = [name isEqualToString:kMXFileStoreRoomMessagesFile]
+        ? [MXFileStore readLocalArchiveAtURL:archiveURL rootClass:MXFileRoomStore.class substituteFor:nil error:&readError]
+        : [MXFileStore readOutgoingArchiveAtURL:archiveURL error:&readError];
+    if (archive && NSThread.isMainThread)
+    {
+        MXLogWarning(@"[MXFileStore] Loaded %@ for room %@ in %.0fms on main", name, roomId, -startDate.timeIntervalSinceNow * 1000);
+    }
+    NSError *quarantineError;
+    if (![self quarantineCorruptArchiveNamed:name inRoomAtURL:roomURL readError:readError error:&quarantineError])
+    {
+        if (error) *error = quarantineError;
+        MXLogWarning(@"[MXFileStore] Could not load or isolate %@ for room %@: %@", name, roomId, quarantineError);
+    }
+    return archive;
+}
+
+- (BOOL)clearSyncCachePreservingLocalDataWithError:(NSError **)error
+{
+    NSFileManager *manager = NSFileManager.defaultManager;
+    for (NSString *path in @[storeUsersPath, storeGroupsPath, [self unreadRoomsFile],
+                             [self unreadFileForRoomsForBackup:NO], [self filtersFileForBackup:NO]])
+    {
+        if ([manager fileExistsAtPath:path] && ![manager removeItemAtPath:path error:error]) return NO;
+    }
+    if (![manager createDirectoryExcludedFromBackupAtPath:storeUsersPath error:error]
+        || ![manager createDirectoryExcludedFromBackupAtPath:storeGroupsPath error:error]) return NO;
+
+    NSURL *storeURL = [NSURL fileURLWithPath:storePath isDirectory:YES];
+    NSArray<NSURL *> *roomURLs = [MXFileStore localDataRoomDirectoriesAtURL:storeURL error:error];
+    if (!roomURLs) return NO;
+    for (NSURL *roomURL in roomURLs)
+    {
+        NSError *draftError;
+        NSAttributedString *draft = [MXFileStore localDraftInRoomAtURL:roomURL error:&draftError];
+        if (![self quarantineCorruptArchiveNamed:kMXFileStoreRoomMessagesFile inRoomAtURL:roomURL readError:draftError error:error]) return NO;
+        NSError *outgoingError;
+        NSArray<MXEvent *> *outgoing = [MXFileStore localOutgoingMessagesInRoomAtURL:roomURL error:&outgoingError];
+        if (![self quarantineCorruptArchiveNamed:kMXFileStoreRoomOutgoingMessagesFile inRoomAtURL:roomURL readError:outgoingError error:error]) return NO;
+        if (!draft.length && !outgoing.count)
+        {
+            if (![manager removeItemAtURL:roomURL error:error]) return NO;
+            continue;
+        }
+
+        MXFileRoomStore *roomStore = [MXFileRoomStore new];
+        roomStore.partialAttributedTextMessage = draft;
+        NSURL *messagesURL = [roomURL URLByAppendingPathComponent:kMXFileStoreRoomMessagesFile];
+        if (!MXFileStoreWriteLocalArchive(roomStore, messagesURL, error)) return NO;
+
+        for (NSString *name in @[kMXFileStoreRoomStateFile, kMXFileStoreRoomAccountDataFile,
+                                 kMXFileStoreRoomReadReceiptsFile, kMXFileStoreRoomThreadedReadReceiptsFile])
+        {
+            NSURL *cacheURL = [roomURL URLByAppendingPathComponent:name];
+            if ([manager fileExistsAtPath:cacheURL.path] && ![manager removeItemAtURL:cacheURL error:error]) return NO;
+        }
+    }
+
+    [self.storeService resetSecondaryStoresWithSender:self];
+    [roomSummaryStore removeAllSummaries];
+    if (metaData.userAccountData || metaData.syncFilterId)
+    {
+        metaData.userAccountData = nil;
+        metaData.syncFilterId = nil;
+        NSURL *metadataURL = [storeURL URLByAppendingPathComponent:kMXFileStoreMedaDataFile];
+        return MXFileStoreWriteLocalArchive(metaData, metadataURL, error) && MXFileStoreSyncPath(storeURL, error);
+    }
+    return YES;
 }
 
 - (void)saveMetaData
@@ -2764,4 +2793,375 @@ static NSUInteger preloadOptions;
     if (saved && ![roomsToCommitForMessages containsObject:roomId]) [roomsToCommitForMessages addObject:roomId];
     return saved;
 }
+@end
+
+#pragma mark - Перенос локальных данных
+
+static NSError *MXFileStoreLocalDataError(NSString *description, NSError *underlying)
+{
+    NSMutableDictionary *details = [@{NSLocalizedDescriptionKey: description} mutableCopy];
+    if (underlying) details[NSUnderlyingErrorKey] = underlying;
+    return [NSError errorWithDomain:kMXFileStoreLocalDataErrorDomain code:1 userInfo:details];
+}
+
+static NSError *MXFileStoreCorruptArchiveError(NSString *description, NSError *underlying)
+{
+    return [NSError errorWithDomain:kMXFileStoreLocalDataErrorDomain code:kMXFileStoreCorruptArchive
+                           userInfo:MXFileStoreLocalDataError(description, underlying).userInfo];
+}
+
+static NSString *const kLegacyDraftKey = @"partialAttributedTextMessage";
+
+static BOOL MXFileStoreSyncPath(NSURL *url, NSError **error)
+{
+    int fd = open(url.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0)
+    {
+        int result;
+        do {
+            result = fsync(fd);
+        } while (result == -1 && errno == EINTR);
+        int syncError = errno;
+        close(fd);
+        if (result == 0) return YES;
+        if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:syncError userInfo:nil];
+        return NO;
+    }
+    if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+    return NO;
+}
+
+static BOOL MXFileStoreWriteLocalArchive(id object, NSURL *url, NSError **error)
+{
+    NSData *archive = [NSKeyedArchiver archivedDataWithRootObject:object requiringSecureCoding:NO error:error];
+    return archive
+        && [archive writeToURL:url options:NSDataWritingAtomic | NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication error:error]
+        && MXFileStoreSyncPath(url, error);
+}
+
+static BOOL MXFileStoreValidateRollbackDirectory(NSURL *destination, const struct stat *databaseDirectory, NSError **outError)
+{
+    NSString *destinationPath = destination.path;
+    if (!destination.isFileURL || ![destinationPath hasPrefix:@"/"])
+    {
+        if (outError) *outError = MXFileStoreLocalDataError(@"Invalid rollback destination path", nil);
+        return NO;
+    }
+
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSArray<NSString *> *components = [destinationPath componentsSeparatedByString:@"/"];
+    NSMutableArray<NSString *> *remaining = [components.reverseObjectEnumerator.allObjects mutableCopy];
+    NSString *directory = @"/";
+    NSUInteger followedLinks = 0;
+    // Проверяем каждый переход. Ссылка внутри SQLite может вести наружу и исчезнуть при удалении базы.
+    while (remaining.count)
+    {
+        NSString *component = remaining.lastObject;
+        [remaining removeLastObject];
+        if (!component.length || [component isEqualToString:@"."]) continue;
+        if ([component isEqualToString:@".."])
+        {
+            directory = directory.stringByDeletingLastPathComponent;
+            continue;
+        }
+
+        NSString *path = [directory stringByAppendingPathComponent:component];
+        struct stat entry;
+        if (lstat(path.fileSystemRepresentation, &entry) == -1)
+        {
+            int lookupError = errno;
+            if (lookupError == ENOENT)
+            {
+                directory = path;
+                continue;
+            }
+            NSError *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:lookupError userInfo:nil];
+            if (outError) *outError = MXFileStoreLocalDataError(@"Cannot validate the rollback destination", error);
+            return NO;
+        }
+        if (entry.st_dev == databaseDirectory->st_dev && entry.st_ino == databaseDirectory->st_ino)
+        {
+            if (outError) *outError = MXFileStoreLocalDataError(@"Rollback path passes through the SQLite account directory", nil);
+            return NO;
+        }
+        if (!S_ISLNK(entry.st_mode))
+        {
+            directory = path;
+            continue;
+        }
+
+        if (++followedLinks > MAXSYMLINKS)
+        {
+            if (outError) *outError = MXFileStoreLocalDataError(@"Too many symbolic links in the rollback destination", nil);
+            return NO;
+        }
+        NSError *error;
+        NSString *target = [manager destinationOfSymbolicLinkAtPath:path error:&error];
+        if (!target)
+        {
+            if (outError) *outError = MXFileStoreLocalDataError(@"Cannot read a symbolic link in the rollback destination", error);
+            return NO;
+        }
+        if ([target hasPrefix:@"/"]) directory = @"/";
+        NSArray<NSString *> *targetComponents = [target componentsSeparatedByString:@"/"];
+        [remaining addObjectsFromArray:targetComponents.reverseObjectEnumerator.allObjects];
+    }
+    return YES;
+}
+
+static BOOL MXFileStorePrepareRollbackDirectory(NSURL *url, NSError **error)
+{
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSURL *parent = url.URLByDeletingLastPathComponent;
+    if (![manager fileExistsAtPath:parent.path] && !MXFileStorePrepareRollbackDirectory(parent, error)) return NO;
+    return [manager createDirectoryExcludedFromBackupAtPath:url.path error:error]
+        && MXFileStoreSyncPath(parent, error);
+}
+
+/// Подменяет `MXFileRoomStore` при разархивировании: берёт только черновик, историю не трогает.
+@interface MXFileStoreLegacyDraftReader : NSObject <NSCoding>
+@property (nonatomic, nullable) NSAttributedString *draft;
+@end
+
+@implementation MXFileStoreLegacyDraftReader
+
+- (instancetype)initWithCoder:(NSCoder *)coder
+{
+    self = [super init];
+    if (self)
+    {
+        id draft = [coder decodeObjectForKey:kLegacyDraftKey];
+        if (draft && ![draft isKindOfClass:NSAttributedString.class])
+        {
+            [coder failWithError:MXFileStoreLocalDataError(@"Invalid draft in MXFileStore archive", nil)];
+            return nil;
+        }
+        _draft = draft;
+    }
+    return self;
+}
+
+- (void)encodeWithCoder:(NSCoder *)coder
+{
+}
+
+@end
+
+@implementation MXFileStore (ArchiveReading)
+
++ (id)readLocalArchiveAtURL:(NSURL *)url rootClass:(Class)rootClass substituteFor:(nullable Class)substitutedClass
+                      error:(NSError **)error
+{
+    NSError *readError;
+    NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:&readError];
+    if (!data)
+    {
+        if ([readError.domain isEqualToString:NSCocoaErrorDomain] && readError.code == NSFileReadNoSuchFileError) return nil;
+        if (error) *error = MXFileStoreLocalDataError(@"Cannot read MXFileStore archive", readError);
+        return nil;
+    }
+    @try
+    {
+        NSKeyedUnarchiver *unarchiver = [[NSKeyedUnarchiver alloc] initForReadingFromData:data error:&readError];
+        if (unarchiver)
+        {
+            unarchiver.requiresSecureCoding = NO;
+            if (substitutedClass) [unarchiver setClass:rootClass forClassName:NSStringFromClass(substitutedClass)];
+            id decoded = [unarchiver decodeTopLevelObjectForKey:NSKeyedArchiveRootObjectKey error:&readError];
+            [unarchiver finishDecoding];
+            if (!readError && [decoded isKindOfClass:rootClass]) return decoded;
+        }
+    }
+    @catch (NSException *exception)
+    {
+        MXLogWarning(@"[MXFileStore] Local data archive is unreadable: %@", exception.reason);
+    }
+    if (error) *error = MXFileStoreCorruptArchiveError(@"MXFileStore archive is unreadable", readError);
+    return nil;
+}
+
++ (MXMemoryRoomOutgoingMessagesStore *)readOutgoingArchiveAtURL:(NSURL *)url error:(NSError **)error
+{
+    MXMemoryRoomOutgoingMessagesStore *decoded = [self readLocalArchiveAtURL:url rootClass:MXMemoryRoomOutgoingMessagesStore.class
+                                                               substituteFor:nil error:error];
+    NSArray *messages = decoded.outgoingMessages;
+    if (decoded && ![messages isKindOfClass:NSArray.class])
+    {
+        if (error) *error = MXFileStoreCorruptArchiveError(@"Invalid message collection in MXFileStore outgoing archive", nil);
+        return nil;
+    }
+    for (id event in messages)
+    {
+        if (![event isKindOfClass:MXEvent.class] || ![event eventId])
+        {
+            if (error) *error = MXFileStoreCorruptArchiveError(@"Invalid entry in MXFileStore outgoing archive", nil);
+            return nil;
+        }
+    }
+    return decoded;
+}
+
+@end
+
+@implementation MXFileStore (LocalDataMigration)
+
++ (NSURL *)accountFolderURLForUserId:(NSString *)userId
+{
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSURL *container = [manager applicationGroupContainerURL] ?: [manager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
+    return [[container URLByAppendingPathComponent:kMXFileStoreFolder isDirectory:YES] URLByAppendingPathComponent:userId isDirectory:YES];
+}
+
++ (NSArray<NSURL *> *)localDataRoomDirectoriesAtURL:(NSURL *)fileStoreURL error:(NSError **)error
+{
+    NSURL *roomsURL = [fileStoreURL URLByAppendingPathComponent:kMXFileStoreRoomsFolder isDirectory:YES];
+    NSError *readError;
+    NSArray *rooms = [NSFileManager.defaultManager contentsOfDirectoryAtURL:roomsURL includingPropertiesForKeys:nil
+                                                                   options:NSDirectoryEnumerationSkipsHiddenFiles error:&readError];
+    if (rooms) return rooms;
+    if ([readError.domain isEqualToString:NSCocoaErrorDomain] && readError.code == NSFileReadNoSuchFileError) return @[];
+    if (error) *error = readError;
+    return nil;
+}
+
++ (NSAttributedString *)localDraftInRoomAtURL:(NSURL *)roomURL error:(NSError **)error
+{
+    NSURL *url = [roomURL URLByAppendingPathComponent:kMXFileStoreRoomMessagesFile];
+    MXFileStoreLegacyDraftReader *reader = [self readLocalArchiveAtURL:url rootClass:MXFileStoreLegacyDraftReader.class substituteFor:MXFileRoomStore.class error:error];
+    return reader.draft;
+}
+
++ (NSArray<MXEvent *> *)localOutgoingMessagesInRoomAtURL:(NSURL *)roomURL error:(NSError **)error
+{
+    NSURL *url = [roomURL URLByAppendingPathComponent:kMXFileStoreRoomOutgoingMessagesFile];
+    return [self readOutgoingArchiveAtURL:url error:error].outgoingMessages;
+}
+
++ (BOOL)writeRollbackMetadataAtURL:(NSURL *)fileStoreURL credentials:(MXCredentials *)credentials error:(NSError **)error
+{
+    NSURL *metadataURL = [fileStoreURL URLByAppendingPathComponent:kMXFileStoreMedaDataFile];
+    NSError *readError;
+    MXFileStoreMetaData *metadata = [self readLocalArchiveAtURL:metadataURL rootClass:MXFileStoreMetaData.class
+                                                substituteFor:nil error:&readError];
+    if (readError)
+    {
+        if (error) *error = readError;
+        return NO;
+    }
+    if (!metadata) metadata = [MXFileStoreMetaData new];
+    metadata.homeServer = credentials.homeServer;
+    metadata.userId = credentials.userId;
+    metadata.version = MXFileStoreCurrentVersion;
+    metadata.eventStreamToken = nil;
+    return MXFileStoreWriteLocalArchive(metadata, metadataURL, error);
+}
+
++ (BOOL)persistLocalDataForRollbackAtURL:(NSURL *)fileStoreURL
+                      avoidingDirectory:(NSURL *)sqliteDirectory
+                            credentials:(MXCredentials *)credentials
+                                 drafts:(NSDictionary<NSString *, NSAttributedString *> *)drafts
+                               outgoing:(NSDictionary<NSString *, NSArray<MXEvent *> *> *)outgoing
+                      replaceLegacyData:(BOOL)legacyAlreadyImported
+                                  error:(NSError **)error
+{
+    NSFileManager *fileManager = NSFileManager.defaultManager;
+    NSURL *roomsURL = [fileStoreURL URLByAppendingPathComponent:kMXFileStoreRoomsFolder isDirectory:YES];
+    struct stat databaseDirectory;
+    if (stat(sqliteDirectory.fileSystemRepresentation, &databaseDirectory) == -1)
+    {
+        NSError *lookupError = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+        if (error) *error = MXFileStoreLocalDataError(@"Cannot locate the SQLite account directory", lookupError);
+        return NO;
+    }
+    if (!MXFileStoreValidateRollbackDirectory(fileStoreURL, &databaseDirectory, error)
+        || !MXFileStoreValidateRollbackDirectory(roomsURL, &databaseDirectory, error)) return NO;
+
+    NSArray<NSURL *> *legacyRoomURLs = [self localDataRoomDirectoriesAtURL:fileStoreURL error:error];
+    if (!legacyRoomURLs) return NO;
+    NSMutableOrderedSet<NSString *> *roomIds = [NSMutableOrderedSet orderedSetWithArray:drafts.allKeys];
+    [roomIds addObjectsFromArray:outgoing.allKeys];
+    for (NSURL *roomURL in legacyRoomURLs)
+    {
+        [roomIds addObject:roomURL.lastPathComponent];
+    }
+    for (NSString *roomId in roomIds)
+    {
+        NSURL *roomURL = [roomsURL URLByAppendingPathComponent:roomId isDirectory:YES];
+        if (!MXFileStoreValidateRollbackDirectory(roomURL, &databaseDirectory, error)) return NO;
+    }
+    if (!MXFileStorePrepareRollbackDirectory(fileStoreURL, error)
+        || !MXFileStorePrepareRollbackDirectory(roomsURL, error)) return NO;
+
+    NSURL *backupURL = [fileStoreURL URLByAppendingPathComponent:kMXFileStoreBackupFolder isDirectory:YES];
+    if ([fileManager fileExistsAtPath:backupURL.path])
+    {
+        if (!legacyAlreadyImported)
+        {
+            if (error) *error = MXFileStoreLocalDataError(@"MXFileStore has an unfinished backup; refusing unsafe rollback", nil);
+            return NO;
+        }
+        // После завершённого импорта SQLite хранит актуальные данные. Старый бэкап мог бы восстановить прежние метаданные.
+        if (![fileManager removeItemAtURL:backupURL error:error]) return NO;
+    }
+    for (NSString *roomId in roomIds)
+    {
+        NSArray<MXEvent *> *sqliteOutgoing = outgoing[roomId];
+        NSAttributedString *sqliteDraft = drafts[roomId];
+        NSURL *roomURL = [roomsURL URLByAppendingPathComponent:roomId isDirectory:YES];
+        NSURL *messagesURL = [roomURL URLByAppendingPathComponent:kMXFileStoreRoomMessagesFile];
+        NSURL *outgoingURL = [roomURL URLByAppendingPathComponent:kMXFileStoreRoomOutgoingMessagesFile];
+        NSError *archiveError;
+        MXFileRoomStore *roomStore = [self readLocalArchiveAtURL:messagesURL rootClass:MXFileRoomStore.class
+                                                   substituteFor:nil error:&archiveError];
+        if (archiveError)
+        {
+            if (error) *error = archiveError;
+            return NO;
+        }
+        MXMemoryRoomOutgoingMessagesStore *existingOutgoing = [self readOutgoingArchiveAtURL:outgoingURL error:&archiveError];
+        if (archiveError)
+        {
+            if (error) *error = archiveError;
+            return NO;
+        }
+
+        BOOL writeDraft = sqliteDraft.length || (legacyAlreadyImported && roomStore);
+        BOOL removeOutgoing = legacyAlreadyImported && existingOutgoing && !sqliteOutgoing.count;
+        if (!writeDraft && !sqliteOutgoing.count && !removeOutgoing) continue;
+        if (!MXFileStorePrepareRollbackDirectory(roomURL, error)) return NO;
+
+        if (writeDraft || (sqliteOutgoing.count && !roomStore))
+        {
+            if (!roomStore) roomStore = [MXFileRoomStore new];
+            // После завершённого импорта пустой черновик в SQLite означает удаление.
+            roomStore.partialAttributedTextMessage = sqliteDraft;
+            if (!MXFileStoreWriteLocalArchive(roomStore, messagesURL, error)) return NO;
+        }
+
+        if (sqliteOutgoing.count)
+        {
+            MXFileRoomOutgoingMessagesStore *outgoingStore = [MXFileRoomOutgoingMessagesStore new];
+            if (!legacyAlreadyImported)
+            {
+                for (MXEvent *event in existingOutgoing.outgoingMessages) [outgoingStore storeOutgoingMessage:event];
+            }
+            for (MXEvent *event in sqliteOutgoing)
+            {
+                [outgoingStore removeOutgoingMessage:event.eventId];
+                [outgoingStore storeOutgoingMessage:event];
+            }
+            if (!MXFileStoreWriteLocalArchive(outgoingStore, outgoingURL, error)) return NO;
+        }
+        else if (removeOutgoing && ![fileManager removeItemAtURL:outgoingURL error:error])
+        {
+            return NO;
+        }
+        if (!MXFileStoreSyncPath(roomURL, error)) return NO;
+    }
+
+    return MXFileStoreSyncPath(roomsURL, error)
+        && [self writeRollbackMetadataAtURL:fileStoreURL credentials:credentials error:error]
+        && MXFileStoreSyncPath(fileStoreURL, error);
+}
+
 @end

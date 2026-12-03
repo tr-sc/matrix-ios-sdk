@@ -97,6 +97,13 @@
     os_unfair_lock_unlock(&_lock);
 }
 
+- (void)updateCommittedCacheWithObjects:(NSDictionary *)objects
+{
+    os_unfair_lock_lock(&_lock);
+    [_cache addEntriesFromDictionary:objects];
+    os_unfair_lock_unlock(&_lock);
+}
+
 - (NSDictionary *)snapshot
 {
     os_unfair_lock_lock(&_lock);

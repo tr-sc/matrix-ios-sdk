@@ -707,6 +707,17 @@ typedef NS_ENUM(NSInteger, MXSQLiteRole)
     });
 }
 
+- (void)afterPendingWrites:(void (^)(NSError *))completion
+{
+    dispatch_async(self.writerQueue, ^{
+        NSError *error;
+        [self withWriter:^BOOL(MXSQLiteConnection *connection, NSError **writeError) {
+            return YES;
+        } error:&error];
+        completion(error);
+    });
+}
+
 - (BOOL)writeSync:(MXSQLiteWriteBody NS_NOESCAPE)body error:(NSError **)error
 {
     NSAssert(!self.isOnWriterQueue, @"[MXSQLiteDatabase] writeSync on the writer queue would deadlock");
@@ -729,6 +740,17 @@ typedef NS_ENUM(NSInteger, MXSQLiteRole)
         *error = blockError;
     }
     return ok;
+}
+
+- (BOOL)writeDurablySync:(MXSQLiteWriteBody NS_NOESCAPE)body error:(NSError **)error
+{
+    return [self withWriter:^BOOL(MXSQLiteConnection *connection, NSError **writeError) {
+        int64_t previous = [connection int64ForQuery:@"PRAGMA synchronous" defaultValue:-1 error:writeError];
+        if (previous < 0 || ![connection execute:@"PRAGMA synchronous = FULL" error:writeError]) return NO;
+        BOOL committed = [self performTransaction:body error:writeError];
+        [connection execute:[NSString stringWithFormat:@"PRAGMA synchronous = %lld", previous] error:nil];
+        return committed;
+    } error:error];
 }
 
 - (BOOL)withWriter:(BOOL (^NS_NOESCAPE)(MXSQLiteConnection *, NSError **))body error:(NSError **)error

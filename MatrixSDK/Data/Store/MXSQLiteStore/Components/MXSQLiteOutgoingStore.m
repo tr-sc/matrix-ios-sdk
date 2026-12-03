@@ -86,6 +86,10 @@ static NSString *const kColumnDraft = @"draft";
         return nil;
     }
     MXEvent *event = [MXEvent modelFromJSON:dictionary];
+    if (!event)
+    {
+        return nil;
+    }
     NSDictionary *clearDictionary = MXSQLiteJSONObject(clear);
     if ([clearDictionary isKindOfClass:NSDictionary.class])
     {
@@ -277,6 +281,11 @@ static NSString *const kColumnDraft = @"draft";
         [self.drafts cacheObject:value forKey:roomId];
     }
     return [value isKindOfClass:NSAttributedString.class] ? value : nil;
+}
+
+- (void)updateCommittedDrafts:(NSDictionary<NSString *, NSAttributedString *> *)drafts
+{
+    [self.drafts updateCommittedCacheWithObjects:drafts];
 }
 
 #pragma mark - MXSQLiteStoreComponent

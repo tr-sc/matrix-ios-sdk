@@ -10,6 +10,15 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+FOUNDATION_EXPORT NSErrorDomain const MXSQLiteDeactivationErrorDomain;
+
+typedef NS_ERROR_ENUM(MXSQLiteDeactivationErrorDomain, MXSQLiteDeactivationError)
+{
+    MXSQLiteDeactivationErrorUnreadable = 1,
+    MXSQLiteDeactivationErrorExportFailed,
+    MXSQLiteDeactivationErrorCleanupFailed,
+};
+
 /**
  Стор сессии приложения при включённом флаге (ADR-0022, iP9). Это `MXSQLiteStore` плюс переключение с MXFileStore
  при открытии:
@@ -30,15 +39,24 @@ NS_ASSUME_NONNULL_BEGIN
 /// Итог переноса последнего открытия; nil — папки MXFileStore не было.
 @property (nonatomic, readonly, nullable) MXSQLiteLegacyImportResult *legacyImportResult;
 
-/// Флаг выключен, а база осталась: удалить базу, ключ и сводки, чтобы MXFileStore начал с чистого синка.
-/// Неотправленные и черновики новой базы при этом теряются (обратного переноса нет).
-+ (void)deactivateForCredentials:(MXCredentials *)credentials
+/// YES, если база удалена после выгрузки или удалять было нечего.
++ (BOOL)deactivateForCredentials:(MXCredentials *)credentials
                    rootDirectory:(nullable NSURL *)rootDirectory
                      keyProvider:(id<MXSQLiteKeyProviding>)keyProvider
     NS_SWIFT_NAME(deactivate(for:rootDirectory:keyProvider:));
 
-/// Последнее открытие базы аккаунта не удалось.
+/// Путь выгрузки можно задать отдельно. nil использует обычный путь MXFileStore аккаунта.
+/// При ошибке чтения или выгрузки база и ключ остаются на месте.
++ (BOOL)deactivateForCredentials:(MXCredentials *)credentials
+                   rootDirectory:(nullable NSURL *)rootDirectory
+                     keyProvider:(id<MXSQLiteKeyProviding>)keyProvider
+               legacyFileStoreURL:(nullable NSURL *)legacyFileStoreURL
+                           error:(NSError **)error
+    NS_SWIFT_NAME(deactivate(for:rootDirectory:keyProvider:legacyFileStoreURL:));
+
+/// Последнее открытие базы или перенос из MXFileStore закончились ошибкой.
 + (BOOL)hasOpenFailureForUserId:(NSString *)userId;
+/// Сбросить обе отметки при выходе из аккаунта или явной повторной попытке.
 + (void)clearOpenFailureForUserId:(NSString *)userId;
 
 @end

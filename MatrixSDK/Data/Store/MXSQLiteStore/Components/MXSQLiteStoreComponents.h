@@ -185,6 +185,7 @@
 
 - (void)storePartialAttributedTextMessageForRoom:(nonnull NSString*)roomId partialAttributedTextMessage:(nonnull NSAttributedString*)partialAttributedTextMessage;
 - (NSAttributedString* _Nullable)partialAttributedTextMessageOfRoom:(nonnull NSString*)roomId;
+- (void)updateCommittedDrafts:(nonnull NSDictionary<NSString *, NSAttributedString *> *)drafts;
 
 /**
  Хук для компонента событий: серверное событие с `unsigned.transaction_id` пришло в синке. Строка `outgoing` с этим

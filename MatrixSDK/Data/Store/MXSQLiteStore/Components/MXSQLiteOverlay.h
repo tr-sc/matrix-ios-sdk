@@ -40,6 +40,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Положить прочитанное из базы в кеш, если ключа там ещё нет (чтение не перетирает свежий коммит).
 - (void)cacheObject:(id)object forKey:(KeyType<NSCopying>)key;
 
+/// Обновить кеш после отдельной транзакции. Незакоммиченные записи сохраняют приоритет.
+- (void)updateCommittedCacheWithObjects:(NSDictionary<KeyType, ObjectType> *)objects;
+
 /// Все незакоммиченные ключи и значения (новые поверх старых).
 - (NSDictionary<KeyType, id> *)snapshot;
 

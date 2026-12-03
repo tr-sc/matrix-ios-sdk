@@ -21,6 +21,9 @@
 
 #import "MXFileRoomStore.h"
 
+/// Версия формата MXFileStore на диске. Миграции используют её при записи метаданных.
+FOUNDATION_EXPORT NSUInteger const MXFileStoreCurrentVersion;
+
 NS_ASSUME_NONNULL_BEGIN
 
 /**
@@ -173,7 +176,7 @@ typedef NS_OPTIONS(NSInteger, MXFileStorePreloadOptions)
 /**
  Load metadata for the store. Sets eventStreamToken.
 
- @param enableClearData flag to enable clearing data in case of eventStreamToken is missing.
+ @param enableClearData Разрешает очистку при отсутствии или повреждении метаданных.
  */
 - (void)loadMetaData:(BOOL)enableClearData;
 
@@ -184,6 +187,24 @@ typedef NS_OPTIONS(NSInteger, MXFileStorePreloadOptions)
  @return the store.
  */
 - (nullable MXFileRoomStore *)roomStoreForRoom:(NSString*)roomId;
+
+@end
+
+@interface MXFileStore (LocalDataMigration)
+
++ (NSURL *)accountFolderURLForUserId:(NSString *)userId;
++ (nullable NSArray<NSURL *> *)localDataRoomDirectoriesAtURL:(NSURL *)fileStoreURL error:(NSError **)error;
++ (nullable NSAttributedString *)localDraftInRoomAtURL:(NSURL *)roomURL error:(NSError **)error;
++ (nullable NSArray<MXEvent *> *)localOutgoingMessagesInRoomAtURL:(NSURL *)roomURL error:(NSError **)error;
+
+/// Записать локальные данные перед открытием MXFileStore. Успех подтверждает синхронизацию файлов и каталогов.
++ (BOOL)persistLocalDataForRollbackAtURL:(NSURL *)fileStoreURL
+                      avoidingDirectory:(NSURL *)sqliteDirectory
+                            credentials:(MXCredentials *)credentials
+                                 drafts:(NSDictionary<NSString *, NSAttributedString *> *)drafts
+                               outgoing:(NSDictionary<NSString *, NSArray<MXEvent *> *> *)outgoing
+                      replaceLegacyData:(BOOL)replaceLegacyData
+                                  error:(NSError **)error;
 
 @end
 
