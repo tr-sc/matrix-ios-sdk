@@ -55,6 +55,7 @@
 
 #pragma mark - Constants definitions
 NSString *const kMXSessionStateDidChangeNotification = @"kMXSessionStateDidChangeNotification";
+NSString *const kMXSessionDidRefreshVersionsNotification = @"kMXSessionDidRefreshVersionsNotification";
 NSString *const kMXSessionNewRoomNotification = @"kMXSessionNewRoomNotification";
 NSString *const kMXSessionWillLeaveRoomNotification = @"kMXSessionWillLeaveRoomNotification";
 NSString *const kMXSessionDidLeaveRoomNotification = @"kMXSessionDidLeaveRoomNotification";
@@ -298,8 +299,8 @@ typedef void (^MXOnResumeDone)(void);
 @property (nonatomic, copy, nullable) NSString *trscSlidingSyncPresence;
 /** TRSC: numbers the legacy /sync requests; an answer of a replaced one is dropped. */
 @property (nonatomic) NSUInteger trscLegacySyncRequestNumber;
-/** TRSC: the legacy /sync request in flight has a caller waiting for it, so it is not restarted. */
-@property (nonatomic) BOOL trscLegacySyncHasCallbacks;
+/** Обычный /sync можно перезапустить, пока нет успешного ответа и вызывающий код не ждёт завершения. */
+@property (nonatomic) BOOL trscLegacySyncCanRestart;
 /** TRSC (B9): rooms subscribed in the requests until an answer to one of them is handled. */
 @property (nonatomic, strong) NSMutableSet<NSString *> *trscNextRequestRoomIds;
 
@@ -2376,7 +2377,7 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
             break;
     }
     // A legacy request whose caller waits (the first sync of `start`) would report the cancel as its failure.
-    if (!eventStreamRequest || !restartable || (!self.slidingSyncConfiguration && self.trscLegacySyncHasCallbacks))
+    if (!eventStreamRequest || !restartable || (!self.slidingSyncConfiguration && !self.trscLegacySyncCanRestart))
     {
         MXLogDebug(@"[MXSession][SyncNet] sync_restart_declined reason=%@ state=%@ request=%@ path=%@",
                    reason, [MXTools readableSessionState:_state], eventStreamRequest ? @"YES" : @"NO", path);
@@ -2757,7 +2758,7 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
         // TRSC: a replaced request's answer is dropped; the network watch sets the client timeout of a
         // long-poll to the server one + 15 s (its watchdog fires at + 10 s).
         NSUInteger trscRequestNumber = ++self.trscLegacySyncRequestNumber;
-        self.trscLegacySyncHasCallbacks = success != nil || failure != nil;
+        self.trscLegacySyncCanRestart = success == nil && failure == nil;
         MXTrscSyncNetWatch *trscNetWatch = [self trscNetWatchForRequest];
         if (trscNetWatch && serverTimeout > 0) clientTimeout = serverTimeout + 15000;
         [trscNetWatch syncRequestDidStartWithServerTimeout:serverTimeout];
@@ -2770,6 +2771,9 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
             {
                 return;
             }
+            // Следующий запрос запустит обработчик этого ответа. Смена сети до его завершения
+            // иначе создаст второй цикл от старого токена синхронизации.
+            self.trscLegacySyncCanRestart = NO;
             [self.trscNetWatch syncRequestDidFinishWithResponse:YES];
             
             NSTimeInterval duration = [[NSDate date] timeIntervalSinceDate:startDate];
@@ -6235,6 +6239,9 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
         if (matrixVersions)
         {
             [self.store storeSupportedMatrixVersions:matrixVersions];
+            [[NSNotificationCenter defaultCenter] postNotificationName:kMXSessionDidRefreshVersionsNotification
+                                                                object:self
+                                                              userInfo:@{@"versions": matrixVersions}];
         }
 
         if (success)

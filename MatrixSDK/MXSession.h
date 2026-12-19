@@ -136,6 +136,9 @@ typedef NS_ENUM(NSUInteger, MXSessionState)
  */
 FOUNDATION_EXPORT NSString *const kMXSessionStateDidChangeNotification;
 
+/** Новый ответ /versions от сервера. В userInfo[@"versions"] передаётся MXMatrixVersions. */
+FOUNDATION_EXPORT NSString *const kMXSessionDidRefreshVersionsNotification;
+
 /**
  Posted when MXSession has detected a new room coming from the event stream.
 

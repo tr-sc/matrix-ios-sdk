@@ -117,6 +117,27 @@ final class MXSQLiteRoomSummaryStoreBenchTests: XCTestCase {
 
     // MARK: - CoreData
 
+    func testCoreDataCapturesMetadataWhenEnqueuingSummary() throws {
+        let userId = "@metadata-\(UUID().uuidString):example.org"
+        let credentials = MXCredentials(homeServer: "https://example.org", userId: userId, accessToken: "test")
+        let container = FileManager.default.applicationGroupContainerURL()
+            ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let folder = container.appendingPathComponent("MXCoreDataRoomSummaryStore").appendingPathComponent(userId)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let store = MXCoreDataRoomSummaryStore(withCredentials: credentials)
+        let roomId = "!row:example.org"
+        let summary = MXSQLiteRoomSummaryStoreTests.summary(roomId, ts: 1)
+        for value in ["первая запись", "обновление"] {
+            summary.others = ["preview": value as NSString]
+            store.storeSummary(summary)
+            summary.others["preview"] = "изменено после записи" as NSString
+            wait { done in store.flush(completion: done) }
+            let saved = try XCTUnwrap(store.summary(ofRoom: roomId))
+            XCTAssertEqual(saved.others?["preview"] as? String, value)
+        }
+    }
+
     func testCoreData() throws {
         let userId = "@bench-\(UUID().uuidString):example.org"
         let credentials = MXCredentials(homeServer: "https://example.org", userId: userId, accessToken: "t")

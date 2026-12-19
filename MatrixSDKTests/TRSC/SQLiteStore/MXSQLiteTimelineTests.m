@@ -592,6 +592,30 @@ static int64_t TrscFakeNowMs(void)
     XCTAssertEqualObjects([_store getReceiptInRoom:kRoomId threadId:kMXEventTimelineMain forUserId:kMe].eventId, @"$e5");
 }
 
+/// Два чтения за одну миллисекунду. Позиция движется только вперёд по порядку событий.
+- (void)testEqualTimestampReceiptsFollowTimelineOrder
+{
+    [_server appendMessagesFrom:1 to:30];
+    [self sync:[_server syncFrom:1 to:30 limited:NO]];
+
+    MXReceiptData *receipt = [MXReceiptData new];
+    receipt.userId = kMe;
+    receipt.threadId = kMXEventTimelineMain;
+    receipt.ts = (uint64_t)(NSDate.date.timeIntervalSince1970 * 1000) + 1000;
+    receipt.eventId = @"$e10";
+    XCTAssertTrue([_store storeReceipt:receipt inRoom:kRoomId]);
+    [self commit];
+
+    receipt.eventId = @"$e30";
+    XCTAssertTrue([_store storeReceipt:receipt inRoom:kRoomId]);
+    receipt.eventId = @"$e10";
+    XCTAssertFalse([_store storeReceipt:receipt inRoom:kRoomId]);
+    receipt.eventId = @"$missing";
+    XCTAssertFalse([_store storeReceipt:receipt inRoom:kRoomId]);
+    [self commit];
+    XCTAssertEqualObjects([_store getReceiptInRoom:kRoomId threadId:kMXEventTimelineMain forUserId:kMe].eventId, @"$e30");
+}
+
 /// «Прочитать всё»: маркер и квитанция — на самом новом событии комнаты.
 - (void)testMarkAllAsReadUsesLatestEvent
 {

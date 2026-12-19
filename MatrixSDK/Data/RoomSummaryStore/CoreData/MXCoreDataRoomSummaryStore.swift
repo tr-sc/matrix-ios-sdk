@@ -62,10 +62,16 @@ public class MXCoreDataRoomSummaryStore: NSObject {
         static let storeFileName: String = "RoomSummaryStore.sqlite"
     }
     
+    private struct PendingSummary {
+        let summary: MXRoomSummaryProtocol
+        let others: [String: NSCoding]?
+        let enqueued: TimeInterval
+    }
+
     private let credentials: MXCredentials
     // Accessed only on backgroundMoc. Each caller still enqueues in context
     // order; deletes and full reads flush staged writes before proceeding.
-    private var pendingSummaries: [(summary: MXRoomSummaryProtocol, enqueued: TimeInterval)] = []
+    private var pendingSummaries: [PendingSummary] = []
     private var summaryFlushScheduled = false
     private static let summaryBatchSize = 32
     #if DEBUG
@@ -226,9 +232,15 @@ public class MXCoreDataRoomSummaryStore: NSObject {
     
     private func saveSummary(_ summary: MXRoomSummaryProtocol) {
         let moc = backgroundMoc
-        let enqueued = ProcessInfo.processInfo.systemUptime
+        // Обработчик превью меняет NSMutableDictionary после возврата из storeSummary.
+        // Копируем его на потоке владельца. Архивацию по-прежнему выполняем в контексте Core Data.
+        let write = PendingSummary(
+            summary: summary,
+            others: summary.others?.mapValues { $0 },
+            enqueued: ProcessInfo.processInfo.systemUptime
+        )
         moc.perform {
-            self.pendingSummaries.append((summary, enqueued))
+            self.pendingSummaries.append(write)
             if self.pendingSummaries.count >= Self.summaryBatchSize {
                 self.flushPendingSummaries()
             }
@@ -260,9 +272,9 @@ public class MXCoreDataRoomSummaryStore: NSObject {
             for write in writes {
                 let summary = write.summary
                 if let existing = models[summary.roomId] {
-                    existing.update(withRoomSummary: summary, in: moc)
+                    existing.update(withRoomSummary: summary, others: write.others, in: moc)
                 } else {
-                    models[summary.roomId] = MXRoomSummaryMO.insert(roomSummary: summary, into: moc)
+                    models[summary.roomId] = MXRoomSummaryMO.insert(roomSummary: summary, others: write.others, into: moc)
                 }
             }
             // Allocate IDs for summaries and their related objects together.

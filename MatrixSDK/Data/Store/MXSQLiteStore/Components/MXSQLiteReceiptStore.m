@@ -163,10 +163,22 @@ static NSString *MXSQLiteThreadIdentifier(NSString *column)
 - (BOOL)storeReceipt:(MXReceiptData *)receipt inRoom:(NSString *)roomId thread:(NSString *)thread
 {
     MXReceiptData *current = [self currentReceiptInRoom:roomId thread:thread userId:receipt.userId];
-    // Нет квитанции или новое событие с более поздним временем (правило MXMemoryStore).
-    if (current && ([receipt.eventId isEqualToString:current.eventId] || receipt.ts <= current.ts))
+    if (current && ([receipt.eventId isEqualToString:current.eventId] || receipt.ts < current.ts))
     {
         return NO;
+    }
+    // Два прочтения могут попасть в одну миллисекунду. Если обе позиции известны,
+    // продвигаем квитанцию только вперёд по порядку событий в комнате.
+    if (current && receipt.ts == current.ts)
+    {
+        id<MXTimelineStore> timeline = self.context.store;
+        int64_t previousOrder, nextOrder;
+        if (![timeline orderOfEvent:current.eventId inRoom:roomId order:&previousOrder]
+            || ![timeline orderOfEvent:receipt.eventId inRoom:roomId order:&nextOrder]
+            || nextOrder <= previousOrder)
+        {
+            return NO;
+        }
     }
     [self.receipts setObject:[receipt copy] forKey:@[roomId, thread, receipt.userId]];
     return YES;

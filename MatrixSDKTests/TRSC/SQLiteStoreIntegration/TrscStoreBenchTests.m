@@ -20,6 +20,7 @@
 
 #import <XCTest/XCTest.h>
 #import <MatrixSDK/MatrixSDK.h>
+#import <MatrixSDK/MatrixSDK-Swift.h>
 
 #import "TrscStandSupport.h"
 
@@ -197,10 +198,23 @@ static const NSUInteger kPage = 50;
 
 - (void)preparePhase
 {
-    // Wipe whatever an earlier run left for this user.
-    MXSession *wipe = [self openSession:nil];
-    [wipe.store deleteAllData];
-    [wipe close];
+    // До подготовки сессии очищаем файловую базу напрямую. После открытия сессии
+    // фоновое чтение сводок может заблокировать синхронное удаление данных Core Data.
+    if ([[TrscStandSupport storeKind] isEqualToString:@"file"])
+    {
+        MXFileStore *fileStore = [[MXFileStore alloc] initWithCredentials:_reader];
+        __attribute__((objc_precise_lifetime)) MXStoreService *service = [[MXStoreService alloc] initWithStore:fileStore credentials:_reader];
+        [service.mainStore deleteAllData];
+        [self wait:@"flush file store" timeout:30 block:^(dispatch_block_t done) {
+            [(MXCoreDataRoomSummaryStore *)fileStore.roomSummaryStore flushWithCompletion:done];
+        }];
+    }
+    else
+    {
+        MXSession *wipe = [self openSession:nil];
+        [wipe.store deleteAllData];
+        [wipe close];
+    }
 
     MXSession *session = [self openSession:nil];
     CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
