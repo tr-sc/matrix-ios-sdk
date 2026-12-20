@@ -33,6 +33,11 @@ PODS:
   - Realm (10.27.0):
     - Realm/Headers (= 10.27.0)
   - Realm/Headers (10.27.0)
+  - SQLCipher (4.10.0):
+    - SQLCipher/standard (= 4.10.0)
+  - SQLCipher/common (4.10.0)
+  - SQLCipher/standard (4.10.0):
+    - SQLCipher/common
   - SwiftyBeaver (1.9.5)
 
 DEPENDENCIES:
@@ -42,16 +47,18 @@ DEPENDENCIES:
   - MatrixSDKCrypto (= 0.17.0)
   - OHHTTPStubs (~> 9.1.0)
   - Realm (= 10.27.0)
+  - SQLCipher (~> 4.5)
   - SwiftyBeaver (= 1.9.5)
 
 SPEC REPOS:
-  https://github.com/CocoaPods/Specs.git:
+  trunk:
     - AFNetworking
     - GZIP
     - libbase58
     - MatrixSDKCrypto
     - OHHTTPStubs
     - Realm
+    - SQLCipher
     - SwiftyBeaver
 
 SPEC CHECKSUMS:
@@ -61,8 +68,9 @@ SPEC CHECKSUMS:
   MatrixSDKCrypto: aa38e272e573c7798aa3cd761b2b61ec5c7731b8
   OHHTTPStubs: 90eac6d8f2c18317baeca36698523dc67c513831
   Realm: 9ca328bd7e700cc19703799785e37f77d1a130f2
+  SQLCipher: eb79c64049cb002b4e9fcb30edb7979bf4706dfc
   SwiftyBeaver: 84069991dd5dca07d7069100985badaca7f0ce82
 
-PODFILE CHECKSUM: 58cba3b80f4adf96e8094c94a44857a15799e7a4
+PODFILE CHECKSUM: 8d3749e2039b65d2f9fab726bd772bef92e8acf8
 
 COCOAPODS: 1.16.2

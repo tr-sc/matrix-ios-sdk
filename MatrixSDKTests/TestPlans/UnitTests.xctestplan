@@ -90,6 +90,7 @@
         "MXRoomKeyEventContentUnitTests",
         "MXRoomKeyInfoFactoryUnitTests",
         "MXRoomStateUnitTests",
+        "MXSQLiteSchemaTests",
         "MXSASTransactionV2UnitTests",
         "MXSessionStartupProgressUnitTests",
         "MXSharedHistoryKeyManagerUnitTests",

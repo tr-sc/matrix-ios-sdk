@@ -1,4 +1,4 @@
-source 'https://github.com/CocoaPods/Specs.git'
+source 'https://cdn.cocoapods.org/'
 
 # Uncomment this line to define a global platform for your project
 
@@ -16,6 +16,7 @@ abstract_target 'MatrixSDK' do
     pod 'Realm', '10.27.0'
     pod 'libbase58', '~> 0.1.4'
     pod 'MatrixSDKCrypto', '0.17.0', :inhibit_warnings => true
+    pod 'SQLCipher', '~> 4.5'
     
     target 'MatrixSDK-iOS' do
         platform :ios, '13.0'
@@ -41,5 +42,13 @@ post_install do |installer|
     target.build_configurations.each do |config|
       config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '13.0'
     end
+  end
+
+  # MatrixSDKCrypto тоже экспортирует sqlite3_*. Сначала линкуем SQLCipher,
+  # чтобы открытие базы и установка ключа использовали одну реализацию SQLite.
+  Dir.glob(installer.sandbox.root.join('Target Support Files', 'Pods-MatrixSDK-*', '*.xcconfig')).each do |path|
+    flags = File.read(path)
+    reordered = flags.sub(/^OTHER_LDFLAGS = (.*) -framework "SQLCipher"/, 'OTHER_LDFLAGS = -framework "SQLCipher" \1')
+    File.write(path, reordered) if flags != reordered
   end
 end
