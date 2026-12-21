@@ -78,6 +78,9 @@ FOUNDATION_EXPORT NSInteger const MXSQLiteExtensionBusyTimeoutMilliseconds;
 /// (у MXFileStore оно в NSUserDefaults после коммита). Реализует компонент меты.
 @property (nonatomic, copy, nullable) NSDictionary *trscSlidingSyncState;
 
+/// Наибольший timestamp квитанции комнаты (любой тред) от пользователей, отличных от `excludedUserId`. 0 — квитанций нет.
+- (uint64_t)newestReceiptTimestampInRoom:(NSString *)roomId excludingUserId:(nullable NSString *)excludedUserId;
+
 /// Открыть на вызывающем потоке (NSE: процесс короткий, стор нужен сразу). Не звать с main приложения.
 - (BOOL)openSynchronouslyWithCredentials:(MXCredentials *)credentials error:(NSError **)error;
 

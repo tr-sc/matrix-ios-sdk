@@ -25,12 +25,16 @@ final class MXSQLiteEventStoreTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func openStore() throws -> MXSQLiteStore {
+    private func openStore(as account: String? = nil) throws -> MXSQLiteStore {
         let store = MXSQLiteStore(keyProvider: sandbox.keys, rootDirectory: sandbox.directory, readOnly: false)
         let done = expectation(description: "open")
         var openError: Error?
-        store.open(with: MXCredentials(homeServer: "https://example.org", userId: userId, accessToken: "t"),
-                   onComplete: { done.fulfill() }, failure: { error in
+        let credentials = MXCredentials(
+            homeServer: "https://example.org",
+            userId: account ?? userId,
+            accessToken: "t"
+        )
+        store.open(with: credentials, onComplete: { done.fulfill() }, failure: { error in
             openError = error
             done.fulfill()
         })
@@ -372,6 +376,119 @@ final class MXSQLiteEventStoreTests: XCTestCase {
 
     // MARK: - Redactions, relations, threads
 
+    private func encryptedMessage() -> MXEvent {
+        let message = event(80, type: "m.room.encrypted", extra: [
+            "content": ["algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "AAAA"]
+        ])
+        message.decryptionError = NSError(domain: "test", code: 1)
+        return message
+    }
+
+    private func decrypt(_ message: MXEvent) {
+        let result = MXEventDecryptionResult()
+        result.clearEvent = [
+            "type": "m.room.message",
+            "content": ["msgtype": "m.text", "body": "secret"]
+        ]
+        message.setClearData(result)
+    }
+
+    func testLateDecryptionDoesNotReachAnotherAccount() throws {
+        let owner = try openStore()
+        let otherId = "@other:example.org"
+        let other = try openStore(as: otherId)
+        let message = encryptedMessage()
+        owner.storeEvent(forRoom: room, event: message, direction: .forwards)
+        other.storeEvent(forRoom: room, event: encryptedMessage(), direction: .forwards)
+        owner.flush()
+        other.flush()
+
+        decrypt(message)
+        owner.replace(message, inRoom: room)
+        owner.flush()
+        other.flush()
+        owner.close()
+        other.close()
+
+        let first = try openStore()
+        let second = try openStore(as: otherId)
+        defer {
+            first.close()
+            second.close()
+        }
+        XCTAssertEqual(first.event(withEventId: "$e80", inRoom: room)?.content["body"] as? String, "secret")
+        let untouched = try XCTUnwrap(second.event(withEventId: "$e80", inRoom: room))
+        XCTAssertNil(untouched.clear)
+        XCTAssertNil(untouched.content["body"])
+    }
+
+    func testLateDecryptionCannotReplaceRedactedRow() throws {
+        let store = try openStore()
+        let original = encryptedMessage()
+        store.storeEvent(forRoom: room, event: original, direction: .forwards)
+        store.flush()
+        let redaction = event(90, type: "m.room.redaction", extra: ["redacts": "$e80"])
+        store.storeEvent(forRoom: room, event: redaction, direction: .forwards)
+        XCTAssertTrue(store.event(withEventId: "$e80", inRoom: room)?.isRedactedEvent() == true)
+
+        decrypt(original)
+        store.replace(original, inRoom: room)
+        XCTAssertTrue(store.event(withEventId: "$e80", inRoom: room)?.isRedactedEvent() == true)
+        store.flush()
+        store.close()
+
+        let reopened = try openStore()
+        defer { reopened.close() }
+        let stored = try XCTUnwrap(reopened.event(withEventId: "$e80", inRoom: room))
+        XCTAssertTrue(stored.isRedactedEvent())
+        XCTAssertNil(stored.clear)
+        XCTAssertNil(stored.content["body"])
+    }
+
+    func testStaleHistoryCannotRestoreRedactedContent() throws {
+        let store = try openStore()
+        sync(store, [10, 80], limited: false)
+        sync(store, [100], limited: true)
+        let gap = try XCTUnwrap(store.holes(inRoom: room, thread: nil).last)
+        let redaction = event(90, type: "m.room.redaction", extra: ["redacts": "$e80"])
+        store.storeEvent(forRoom: room, event: redaction, direction: .forwards)
+        let context = MXEventContext()
+        context.event = event(80)
+        store.insert(context, inRoom: room)
+        XCTAssertTrue(store.event(withEventId: "$e80", inRoom: room)?.isRedactedEvent() == true)
+        store.flush()
+        store.applyPage(page([event(80)], end: nil), to: gap, direction: .backwards)
+        XCTAssertTrue(store.event(withEventId: "$e80", inRoom: room)?.isRedactedEvent() == true)
+        store.flush()
+        store.close()
+
+        let reopened = try openStore()
+        defer { reopened.close() }
+        let stored = try XCTUnwrap(reopened.event(withEventId: "$e80", inRoom: room))
+        XCTAssertTrue(stored.isRedactedEvent())
+        XCTAssertNil(stored.content["body"])
+    }
+
+    func testLateCommitCannotUndoRedactionFromAnotherConnection() throws {
+        let first = try openStore()
+        sync(first, [80], limited: false)
+        first.flush()
+        let second = try openStore()
+        first.replace(event(80), inRoom: room)
+        let redaction = event(90, type: "m.room.redaction", extra: ["redacts": "$e80"])
+        second.storeEvent(forRoom: room, event: redaction, direction: .forwards)
+        second.flush()
+        second.close()
+        first.flush()
+        first.close()
+
+        let reopened = try openStore()
+        defer { reopened.close() }
+        let stored = try XCTUnwrap(reopened.event(withEventId: "$e80", inRoom: room))
+        XCTAssertTrue(stored.isRedactedEvent())
+        XCTAssertNil(stored.content["body"])
+    }
+
     func testRedactionBeforeItsTargetIsAppliedWhenTheTargetArrives() throws {
         let store = try openStore()
         sync(store, [100], limited: true)
@@ -555,5 +672,44 @@ final class MXSQLiteEventStoreTests: XCTestCase {
             store.deleteAllData()
             store.close()
         }
+    }
+
+    func testEqualOrderEventsArePreservedAcrossCommitPagesAndEnumerator() throws {
+        let store = try openStore()
+        let events = [
+            event(10, id: "$e1", ts: 1001),
+            event(20, id: "$e2", ts: 1002),
+            event(20, id: "$e3", ts: 1003),
+            event(20, id: "$e4", ts: 1004),
+            event(30, id: "$e5", ts: 1005),
+        ]
+        store.noteSyncTimeline(inRoom: room, firstEvent: events.first, limited: false, prevBatch: nil)
+        for item in events {
+            store.storeEvent(forRoom: room, event: item, direction: .forwards)
+        }
+        store.flush()
+        store.close()
+
+        let reopened = try openStore()
+        defer { reopened.close() }
+
+        // Ни одно событие с равным `ord` не должно было удалиться при коммите.
+        let total = reopened.database?.readValue { $0.scalarInt("SELECT COUNT(*) FROM event") } ?? -1
+        XCTAssertEqual(total, 5)
+
+        // Лимит 2 режет ровно внутри группы `ord == 20`: страница сохраняет группу целиком,
+        // а следующая страница `beforeOrder: 20` отдаёт `$e1` без потери ни одного события.
+        let newest = reopened.latestPage(inRoom: room, thread: nil, limit: 2, types: nil)
+        XCTAssertEqual(newest.events.map(\.eventId), ["$e2", "$e3", "$e4", "$e5"])
+        let older = reopened.page(inRoom: room, thread: nil, beforeOrder: 20, limit: 2, types: nil)
+        XCTAssertEqual(older.events.map(\.eventId), ["$e1"])
+
+        // Перечислитель с композитным курсором `(ord, sub)` отдаёт все 5 событий.
+        let enumerator = try XCTUnwrap(reopened.messagesEnumerator(forRoom: room))
+        var seen: [String] = []
+        while let next = enumerator.nextEvent {
+            seen.append(next.eventId)
+        }
+        XCTAssertEqual(seen, ["$e5", "$e4", "$e3", "$e2", "$e1"])
     }
 }

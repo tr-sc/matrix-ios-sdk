@@ -136,7 +136,29 @@
     return result;
 }
 
+/// Под замком: вернуть значение в `pending`, если ключ не переписали в `pending` или в более новой партии.
+- (void)unlockedRequeueObject:(id)value forKey:(id)key
+{
+    if (_pending[key])
+    {
+        return;
+    }
+    for (NSDictionary *newer in _inflight)
+    {
+        if (newer[key])
+        {
+            return;
+        }
+    }
+    _pending[key] = value;
+}
+
 - (void)finishOldestCommitted:(BOOL)committed
+{
+    [self finishOldestCommitted:committed requeueKeys:nil];
+}
+
+- (void)finishOldestCommitted:(BOOL)committed requeueKeys:(NSSet *)requeueKeys
 {
     os_unfair_lock_lock(&_lock);
     if (!_inflight.count)
@@ -148,23 +170,28 @@
     [_inflight removeObjectAtIndex:0];
     if (committed)
     {
-        [_cache addEntriesFromDictionary:batch];
+        if (requeueKeys.count)
+        {
+            [batch enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *stop) {
+                if ([requeueKeys containsObject:key])
+                {
+                    [self unlockedRequeueObject:value forKey:key];
+                }
+                else if (self->_cache)
+                {
+                    self->_cache[key] = value;
+                }
+            }];
+        }
+        else
+        {
+            [_cache addEntriesFromDictionary:batch];
+        }
     }
     else
     {
         [batch enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *stop) {
-            if (self->_pending[key])
-            {
-                return;
-            }
-            for (NSDictionary *newer in self->_inflight)
-            {
-                if (newer[key])
-                {
-                    return;
-                }
-            }
-            self->_pending[key] = value;
+            [self unlockedRequeueObject:value forKey:key];
         }];
     }
     os_unfair_lock_unlock(&_lock);

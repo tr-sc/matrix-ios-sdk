@@ -12,22 +12,48 @@
 NSString *const MXSQLiteKeychainService = @"org.matrix.sdk.sqlite-store";
 
 @implementation MXSQLiteKeyMaterial
+{
+    NSMutableData *_keyData;
+    NSMutableData *_saltData;
+}
 
 - (instancetype)initWithKey:(NSData *)key salt:(NSData *)salt
 {
     self = [super init];
     if (self)
     {
-        _key = [key copy];
-        _salt = [salt copy];
+        _keyData = [key mutableCopy];
+        _saltData = [salt mutableCopy];
     }
     return self;
+}
+
+- (void)dealloc
+{
+    if (_keyData.length)
+    {
+        memset_s(_keyData.mutableBytes, _keyData.length, 0, _keyData.length);
+    }
+    if (_saltData.length)
+    {
+        memset_s(_saltData.mutableBytes, _saltData.length, 0, _saltData.length);
+    }
+}
+
+- (NSData *)key
+{
+    return _keyData;
+}
+
+- (NSData *)salt
+{
+    return _saltData;
 }
 
 - (NSString *)description
 {
     // Ни ключа, ни соли в логах.
-    return [NSString stringWithFormat:@"<MXSQLiteKeyMaterial %lu+%lu bytes>", (unsigned long)_key.length, (unsigned long)_salt.length];
+    return [NSString stringWithFormat:@"<MXSQLiteKeyMaterial %lu+%lu bytes>", (unsigned long)_keyData.length, (unsigned long)_saltData.length];
 }
 
 @end

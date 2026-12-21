@@ -86,7 +86,7 @@ class MXCryptoV2: NSObject, MXCrypto {
             handler: machine,
             getRoomAction: getRoomAction
         )
-        decryptor = MXRoomEventDecryption(handler: machine)
+        decryptor = MXRoomEventDecryption(handler: machine, session: session)
         
         deviceInfoSource = MXDeviceInfoSource(source: machine)
         trustLevelSource = MXTrustLevelSource(

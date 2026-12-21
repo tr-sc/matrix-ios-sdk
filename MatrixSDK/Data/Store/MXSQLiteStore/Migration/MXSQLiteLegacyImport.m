@@ -82,6 +82,12 @@ static NSNumber *MXSQLiteReadLegacyImportMarker(MXSQLiteConnection *connection, 
         result.error = markerError ?: MXSQLiteLegacyImportMakeError(@"Cannot read SQLite legacy import marker", nil);
         return result;
     }
+    // Даже при повторном открытии нельзя разрешать удаление каталога до восстановления MXFileStore.
+    if ([MXFileStore hasPendingRecoveryAtURL:fileStoreURL])
+    {
+        result.error = MXSQLiteLegacyImportMakeError(@"MXFileStore needs recovery before migration", nil);
+        return result;
+    }
     if (marker.boolValue)
     {
         result.skipped = YES;

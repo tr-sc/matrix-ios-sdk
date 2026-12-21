@@ -199,6 +199,82 @@ final class MXSQLiteAggregationsStoreTests: XCTestCase {
         XCTAssertEqual(reactions(try persistAndReopen().reactionCounts(onEvent: "$n")), ["a1"])
     }
 
+    func testFlushWaitsForInFlightAsyncWrite() throws {
+        // Блокируем писателя, чтобы фоновый `scheduleFlush` забрал накладку в полёт и ждал очереди.
+        let writerStarted = DispatchSemaphore(value: 0)
+        let releaseWriter = DispatchSemaphore(value: 0)
+        harness.database.write({ _, _ in
+            writerStarted.signal()
+            _ = releaseWriter.wait(timeout: .now() + 5)
+            return true
+        }, completion: nil)
+        XCTAssertEqual(writerStarted.wait(timeout: .now() + 5), .success)
+
+        aggregations.addOrUpdate(count("a", 1, ts: 1), onEvent: "$e", inRoom: room)
+        aggregations.add(relation("$r1", on: "$e", "a"), inRoom: room)
+        // Даём `flushQueue` забрать `pending` и поставить транзакцию следом за блокирующей записью.
+        Thread.sleep(forTimeInterval: 0.05)
+
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.1) {
+            releaseWriter.signal()
+        }
+        aggregations.flush()
+
+        XCTAssertEqual(harness.count("SELECT COUNT(*) FROM reaction_count"), 1)
+        XCTAssertEqual(harness.count("SELECT COUNT(*) FROM reaction_relation"), 1)
+        let reopened = try persistAndReopen()
+        XCTAssertEqual(reactions(reopened.reactionCounts(onEvent: "$e")), ["a1"])
+        XCTAssertEqual(reopened.reactionRelations(onEvent: "$e")?.map(\.reactionEventId), ["$r1"])
+    }
+
+    func testInFlightWriteNeverEscapesReplaceOrRoomClear() throws {
+        let other = "!other:x"
+        aggregations.addOrUpdate(count("keep", 1, ts: 1), onEvent: "$otherEvent", inRoom: other)
+        aggregations.add(relation("$keepRel", on: "$otherEvent", "keep"), inRoom: other)
+        aggregations.flush()
+
+        for iteration in 0..<40 {
+            let eventId = "$ev-\(iteration)"
+            let extraEventId = "$ev-extra-\(iteration)"
+            let relId = "$rel-\(iteration)"
+
+            let writerStarted = DispatchSemaphore(value: 0)
+            let releaseWriter = DispatchSemaphore(value: 0)
+            harness.database.write({ _, _ in
+                writerStarted.signal()
+                _ = releaseWriter.wait(timeout: .now() + 5)
+                return true
+            }, completion: nil)
+            XCTAssertEqual(writerStarted.wait(timeout: .now() + 5), .success)
+
+            aggregations.addOrUpdate(count("a", 1, ts: 1), onEvent: eventId, inRoom: room)
+            aggregations.addOrUpdate(count("b", 1, ts: 2), onEvent: eventId, inRoom: room)
+            aggregations.addOrUpdate(count("c", 1, ts: 3), onEvent: eventId, inRoom: room)
+            aggregations.add(relation(relId, on: eventId, "c"), inRoom: room)
+            aggregations.addOrUpdate(count("x", 1, ts: 4), onEvent: extraEventId, inRoom: room)
+
+            // Отпускаем писателя параллельно с заменой и очисткой, чтобы коммит в полёте пересекался с чтением.
+            DispatchQueue.global(qos: .userInitiated).async {
+                releaseWriter.signal()
+            }
+
+            aggregations.setReactionCounts([count("b", 7, ts: 2), count("d", 1, ts: 5)], onEvent: eventId, inRoom: room)
+            XCTAssertEqual(reactions(aggregations.reactionCounts(onEvent: eventId)), ["b7", "d1"], "iteration \(iteration)")
+
+            aggregations.deleteAllReactionCounts(inRoom: room)
+            aggregations.deleteAllReactionRelations(inRoom: room)
+            XCTAssertNil(aggregations.reactionCounts(onEvent: eventId), "iteration \(iteration)")
+            XCTAssertNil(aggregations.reactionCounts(onEvent: extraEventId), "iteration \(iteration)")
+            XCTAssertNil(aggregations.reactionRelations(onEvent: eventId), "iteration \(iteration)")
+        }
+
+        let reopened = try persistAndReopen()
+        XCTAssertEqual(harness.count("SELECT COUNT(*) FROM reaction_count"), 1)
+        XCTAssertEqual(harness.count("SELECT COUNT(*) FROM reaction_relation"), 1)
+        XCTAssertEqual(reactions(reopened.reactionCounts(onEvent: "$otherEvent")), ["keep1"])
+        XCTAssertEqual(reopened.reactionRelations(onEvent: "$otherEvent")?.map(\.reactionEventId), ["$keepRel"])
+    }
+
     // MARK: - Выбор стора в MXAggregations
 
     func testSQLiteSessionStoreGetsSQLiteAggregationsAndDropsRealmOnce() throws {

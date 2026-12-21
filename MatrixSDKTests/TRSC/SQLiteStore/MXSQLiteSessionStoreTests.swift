@@ -80,6 +80,31 @@ final class MXSQLiteSessionStoreTests: XCTestCase {
 
     // MARK: - Tests
 
+    func testInterruptedFileStoreCommitKeepsOnlyCopyOfOutgoingMessage() throws {
+        try writeLegacyRoom(roomA, outgoing: ["~pending"], draft: nil)
+        let path = "rooms/\(roomA)/outgoingMessages"
+        let current = legacy.appendingPathComponent(path)
+        let backup = legacy.appendingPathComponent("backup/token/\(path)")
+        let manager = FileManager.default
+        try manager.createDirectory(at: backup.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try manager.moveItem(at: current, to: backup)
+        let original = try Data(contentsOf: backup)
+
+        let store = makeStore()
+        XCTAssertThrowsError(try open(store))
+        store.close()
+        XCTAssertEqual(try Data(contentsOf: backup), original)
+        guard manager.fileExists(atPath: backup.path) else { return }
+
+        // Имитируем завершившееся восстановление MXFileStore и повторяем перенос.
+        try manager.moveItem(at: backup, to: current)
+        try manager.removeItem(at: legacy.appendingPathComponent("backup"))
+        let reopened = makeStore()
+        try open(reopened)
+        defer { reopened.close() }
+        XCTAssertEqual(reopened.outgoingMessages(inRoom: roomA)?.compactMap(\.eventId), ["~pending"])
+    }
+
     func testFirstOpenMovesOutgoingAndDraftsAndRemovesTheFileStore() throws {
         try writeLegacyRoom(roomA, outgoing: ["~a1", "~a2"], draft: "draft A")
         try writeLegacyRoom(roomB, outgoing: [], draft: "draft B")

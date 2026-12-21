@@ -1248,7 +1248,11 @@ NSString *const kMXRoomInviteStateEventIdPrefix = @"invite-";
     // Make sure we have not processed this event yet
     if (fromStore == NO && [store eventExistsWithEventId:event.eventId inRoom:room.roomId])
     {
-        if (event.redactedBecause && [self preservesContextHistory]) [store replaceEvent:event inRoom:room.roomId];
+        // Событие могло попасть в SQLite из пуша раньше, чем синк вернул его уже удалённым.
+        if (event.redactedBecause && (timelineStore || [self preservesContextHistory]))
+        {
+            [store replaceEvent:event inRoom:room.roomId];
+        }
         return;
     }
 
@@ -2246,6 +2250,26 @@ static NSError *MXRoomEventTimelineCancelledError(void)
             }
             [self->timelineStore applyPage:response toHole:hole direction:direction];
             [self->store commit];
+            // Если страница истории принесла удаление последнего сообщения сводки (или его уже удалённую копию),
+            // пересчитываем `lastMessage`, иначе в списке чатов останется удалённый текст.
+            NSString *lastMessageId = self->room.summary.lastMessage.eventId;
+            if (lastMessageId.length)
+            {
+                BOOL redactedLast = NO;
+                for (MXEvent *event in response.chunk)
+                {
+                    if ((event.eventType == MXEventTypeRoomRedaction && [event.redacts isEqualToString:lastMessageId])
+                        || ([event.eventId isEqualToString:lastMessageId] && event.isRedactedEvent))
+                    {
+                        redactedLast = YES;
+                        break;
+                    }
+                }
+                if (redactedLast)
+                {
+                    [self->room.summary resetLastMessage:nil failure:nil commit:YES];
+                }
+            }
             // TRSC iP12: page_fetch_ms — запрос, расшифровка и запись в дыру (коммит на писателе — асинхронно).
             [MXTrscStoreMetrics reportPageFetch:self->store milliseconds:(CACurrentMediaTime() - fetchStarted) * 1000
                                       direction:backwards ? @"back" : @"forward" count:limit rows:response.chunk.count];
@@ -2353,6 +2377,24 @@ static NSError *MXRoomEventTimelineCancelledError(void)
         [events addObjectsFromArray:eventContext.eventsAfter ?: @[]];
         [self fixRoomIdInEvents:events];
         [self initialiseState:eventContext.state];
+        // Сохраняем lazy-loaded участников ответа /context в `room_state`, если их ещё нет в живом состоянии комнаты.
+        MXRoomState *liveState = self->room.trscLoadedState;
+        if (eventContext.state.count && liveState)
+        {
+            NSMutableArray<MXEvent *> *missingMembers = [NSMutableArray array];
+            for (MXEvent *stateEvent in eventContext.state)
+            {
+                if (stateEvent.eventType == MXEventTypeRoomMember && stateEvent.stateKey.length
+                    && ![liveState.members memberWithUserId:stateEvent.stateKey])
+                {
+                    [missingMembers addObject:stateEvent];
+                }
+            }
+            if (missingMembers.count)
+            {
+                [self->store storeStateForRoom:roomId stateEvents:missingMembers];
+            }
+        }
         [self holesResetPaginationKeeping:operation];
         [self decryptEvents:events onComplete:^{
             MXStrongifyAndReturnIfNil(self);

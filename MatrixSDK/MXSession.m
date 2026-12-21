@@ -6409,7 +6409,7 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
                 MXEvent *event = eventsToDecrypt[index];
                 MXEventDecryptionResult *result = results[index];
                 
-                [event setClearData:result];
+                [self applyDecryptionResult:result toEvent:event];
                 
                 if (result.error)
                 {
@@ -6438,11 +6438,42 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
     }
 }
 
+- (void)applyDecryptionResult:(MXEventDecryptionResult *)result toEvent:(MXEvent *)event
+{
+    BOOL hadClear = event.clearEvent != nil;
+    BOOL retry = event.decryptionError != nil;
+    [event setClearData:result];
+    if ((retry || !hadClear) && event.clearEvent && event.roomId.length)
+    {
+        BOOL persisted = NO;
+        if ([self.store conformsToProtocol:@protocol(MXTimelineStore)]
+            && (retry || (event.eventId.length && [self.store eventExistsWithEventId:event.eventId inRoom:event.roomId])))
+        {
+            // После перезапуска SQLite нерасшифрованная строка открывается с `decryptionError == nil`.
+            // Сохраняем расшифровку в базу и для такого события, если оно уже лежит в хранилище.
+            [self.store replaceEvent:event inRoom:event.roomId];
+            persisted = YES;
+        }
+        if (retry || persisted)
+        {
+            [self.aggregations handleDecryptedEvent:event];
+            if (!retry)
+            {
+                [self refreshSummaryForDecryptedEvent:event];
+            }
+        }
+    }
+}
+
 // Called when an event finally got decrypted after a late room key reception
 - (void)onDidDecryptEvent:(NSNotification *)notification
 {
     MXEvent *event = notification.object;
+    [self refreshSummaryForDecryptedEvent:event];
+}
 
+- (void)refreshSummaryForDecryptedEvent:(MXEvent *)event
+{
     // Check if this event can interest the room summary
     MXRoomSummary *summary = [self roomSummaryWithRoomId:event.roomId];
     if (summary)

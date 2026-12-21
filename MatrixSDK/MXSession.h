@@ -361,6 +361,7 @@ FOUNDATION_EXPORT NSString *const kMXSessionNoRoomTag;
 @class MXHomeserverCapabilitiesService;
 @class MXThreadingService;
 @class MXCapabilities;
+@class MXEventDecryptionResult;
 @class MXEventStreamService;
 @class MXLocationService;
 @class MXSessionStartupProgress;
@@ -1703,6 +1704,10 @@ typedef void (^MXOnBackgroundSyncFail)(NSError *error);
 - (void)decryptEvents:(NSArray<MXEvent*> *)events
            inTimeline:(NSString*)timeline
            onComplete:(void (^)(NSArray<MXEvent*> *failedEvents))onComplete;
+
+/// При поздней расшифровке сохраняет результат только в хранилище этой сессии.
+- (void)applyDecryptionResult:(MXEventDecryptionResult *)result toEvent:(MXEvent *)event
+    NS_SWIFT_NAME(applyDecryptionResult(_:to:));
 
 #pragma mark - Global events listeners
 /**

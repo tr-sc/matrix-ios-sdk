@@ -83,6 +83,16 @@ typedef NS_ENUM(NSInteger, MXSQLiteThreadScope)
 @interface MXSQLiteEventFilter : NSObject <NSCopying>
 @property (nonatomic) int64_t minOrder;
 @property (nonatomic) int64_t maxOrder;
+/// Строгая нижняя граница по паре `(ord, sub)` — для курсоров и непрочитанного при равном `ord`.
+@property (nonatomic) BOOL hasAfterPosition;
+@property (nonatomic) int64_t afterOrder;
+@property (nonatomic) int64_t afterSub;
+/// Строгая верхняя граница по паре `(ord, sub)` — для перечислителя и страниц при равном `ord`.
+@property (nonatomic) BOOL hasBeforePosition;
+@property (nonatomic) int64_t beforeOrder;
+@property (nonatomic) int64_t beforeSub;
+/// Нижняя исключающая граница по `ts` (fallback непрочитанного по времени квитанции). INT64_MIN — не задана.
+@property (nonatomic) int64_t minExclusiveTs;
 @property (nonatomic, copy, nullable) NSSet<NSString *> *types;
 @property (nonatomic) MXSQLiteThreadScope threadScope;
 @property (nonatomic, copy, nullable) NSString *threadId;

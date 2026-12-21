@@ -50,6 +50,8 @@ static MXReactionRelation *MXSQLiteCopyRelation(MXReactionRelation *source)
     os_unfair_lock _stateLock;
     /// `deleteAll` без открытой базы: строки базы не видны, пока очистка не записана.
     BOOL _pendingDeleteAll;
+    /// Число транзакций `deleteAll`, уже отданных писателю и ещё не подтверждённых.
+    NSUInteger _inflightDeleteAll;
     /// Есть записи, отложенные до появления строки `room`.
     BOOL _waitingForRooms;
 }
@@ -141,7 +143,7 @@ static MXReactionRelation *MXSQLiteCopyRelation(MXReactionRelation *source)
 - (BOOL)hidesDatabase
 {
     os_unfair_lock_lock(&_stateLock);
-    BOOL result = _pendingDeleteAll;
+    BOOL result = _pendingDeleteAll || _inflightDeleteAll > 0;
     os_unfair_lock_unlock(&_stateLock);
     return result;
 }
@@ -184,6 +186,8 @@ static MXReactionRelation *MXSQLiteRelationFromRow(MXSQLiteStatement *statement)
 /// Все реакции события: база, поверх — накладка. reaction → count.
 - (NSMutableDictionary<NSString *, MXReactionCount *> *)countsByReactionOnEvent:(NSString *)eventId
 {
+    // Снимок накладки до чтения базы: если фоновая запись завершится между шагами, строка попадёт хотя бы в один из них.
+    NSDictionary<NSArray<NSString *> *, id> *overlay = [self.counts snapshot];
     NSMutableDictionary<NSString *, MXReactionCount *> *result = [NSMutableDictionary dictionary];
     NSArray<MXReactionCount *> *rows = [self readRows:@"SELECT reaction, count, origin_ts, mine FROM reaction_count WHERE event_id = ?1"
                                                  bind:^(MXSQLiteStatement *statement) { [statement bindText:eventId at:1]; }
@@ -192,7 +196,7 @@ static MXReactionRelation *MXSQLiteRelationFromRow(MXSQLiteStatement *statement)
     {
         result[count.reaction] = count;
     }
-    [[self.counts snapshot] enumerateKeysAndObjectsUsingBlock:^(NSArray<NSString *> *key, id value, BOOL *stop) {
+    [overlay enumerateKeysAndObjectsUsingBlock:^(NSArray<NSString *> *key, id value, BOOL *stop) {
         if (![key[0] isEqualToString:eventId])
         {
             return;
@@ -276,6 +280,8 @@ static MXReactionRelation *MXSQLiteRelationFromRow(MXSQLiteStatement *statement)
 
 - (void)deleteAllReactionCountsInRoom:(NSString *)roomId
 {
+    // Снимок до чтения SQLite, чтобы запись в полёте не ушла из накладки до попадания в запрос.
+    NSDictionary<NSArray<NSString *> *, id> *overlay = [self.counts snapshot];
     NSArray<NSArray<NSString *> *> *keys = [self readRows:@"SELECT c.event_id, c.reaction FROM reaction_count c "
                                                            "JOIN room r ON r.rid = c.rid WHERE r.room_id = ?1"
                                                      bind:^(MXSQLiteStatement *statement) { [statement bindText:roomId at:1]; }
@@ -286,7 +292,7 @@ static MXReactionRelation *MXSQLiteRelationFromRow(MXSQLiteStatement *statement)
     {
         [self.counts setObject:NSNull.null forKey:key];
     }
-    [[self.counts snapshot] enumerateKeysAndObjectsUsingBlock:^(NSArray<NSString *> *key, id value, BOOL *stop) {
+    [overlay enumerateKeysAndObjectsUsingBlock:^(NSArray<NSString *> *key, id value, BOOL *stop) {
         if ([value isKindOfClass:MXSQLiteReactionEntry.class] && [((MXSQLiteReactionEntry *)value).roomId isEqualToString:roomId])
         {
             [self.counts setObject:NSNull.null forKey:key];
@@ -326,6 +332,8 @@ static MXReactionRelation *MXSQLiteRelationFromRow(MXSQLiteStatement *statement)
 
 - (NSArray<MXReactionRelation *> *)reactionRelationsOnEvent:(NSString *)eventId
 {
+    // Снимок накладки до чтения базы исключает пропуск связей при коммите в полёте.
+    NSDictionary<NSString *, id> *overlay = [self.relations snapshot];
     NSMutableDictionary<NSString *, MXReactionRelation *> *byReactionEvent = [NSMutableDictionary dictionary];
     NSArray<MXReactionRelation *> *rows = [self readRows:@"SELECT reaction_event_id, event_id, reaction, ts FROM reaction_relation WHERE event_id = ?1"
                                                     bind:^(MXSQLiteStatement *statement) { [statement bindText:eventId at:1]; }
@@ -334,7 +342,7 @@ static MXReactionRelation *MXSQLiteRelationFromRow(MXSQLiteStatement *statement)
     {
         byReactionEvent[relation.reactionEventId] = relation;
     }
-    [[self.relations snapshot] enumerateKeysAndObjectsUsingBlock:^(NSString *key, id value, BOOL *stop) {
+    [overlay enumerateKeysAndObjectsUsingBlock:^(NSString *key, id value, BOOL *stop) {
         MXReactionRelation *relation = [value isKindOfClass:MXSQLiteReactionEntry.class] ? ((MXSQLiteReactionEntry *)value).relation : nil;
         byReactionEvent[key] = [relation.eventId isEqualToString:eventId] ? MXSQLiteCopyRelation(relation) : nil;
     }];
@@ -353,6 +361,8 @@ static MXReactionRelation *MXSQLiteRelationFromRow(MXSQLiteStatement *statement)
 
 - (void)deleteAllReactionRelationsInRoom:(NSString *)roomId
 {
+    // Снимок до чтения SQLite, чтобы запись в полёте не ушла из накладки до попадания в запрос.
+    NSDictionary<NSString *, id> *overlay = [self.relations snapshot];
     NSArray<NSString *> *keys = [self readRows:@"SELECT x.reaction_event_id FROM reaction_relation x "
                                                 "JOIN room r ON r.rid = x.rid WHERE r.room_id = ?1"
                                           bind:^(MXSQLiteStatement *statement) { [statement bindText:roomId at:1]; }
@@ -361,7 +371,7 @@ static MXReactionRelation *MXSQLiteRelationFromRow(MXSQLiteStatement *statement)
     {
         [self.relations setObject:NSNull.null forKey:key];
     }
-    [[self.relations snapshot] enumerateKeysAndObjectsUsingBlock:^(NSString *key, id value, BOOL *stop) {
+    [overlay enumerateKeysAndObjectsUsingBlock:^(NSString *key, id value, BOOL *stop) {
         if ([value isKindOfClass:MXSQLiteReactionEntry.class] && [((MXSQLiteReactionEntry *)value).roomId isEqualToString:roomId])
         {
             [self.relations setObject:NSNull.null forKey:key];
@@ -439,10 +449,21 @@ static MXReactionRelation *MXSQLiteRelationFromRow(MXSQLiteStatement *statement)
     os_unfair_lock_lock(&_stateLock);
     BOOL clear = _pendingDeleteAll;
     os_unfair_lock_unlock(&_stateLock);
-    if (!database || database.readOnly || database.isOnWriterQueue
-        || (!self.counts.hasPending && !self.relations.hasPending && !clear))
+    if (!database || database.readOnly || database.isOnWriterQueue)
     {
         [self.flushLock unlock];
+        return;
+    }
+    if (!self.counts.hasPending && !self.relations.hasPending && !clear)
+    {
+        [self.flushLock unlock];
+        if (synchronously)
+        {
+            // Асинхронный flush мог уже забрать `pending` и поставить запись писателю: дожидаемся её коммита и `finishWrite:`.
+            [database withWriter:^BOOL(MXSQLiteConnection *connection, NSError **error) {
+                return YES;
+            } error:nil];
+        }
         return;
     }
 
@@ -555,6 +576,7 @@ static MXReactionRelation *MXSQLiteRelationFromRow(MXSQLiteStatement *statement)
     {
         os_unfair_lock_lock(&_stateLock);
         _pendingDeleteAll = NO;
+        _inflightDeleteAll += 1;
         os_unfair_lock_unlock(&_stateLock);
     }
 
@@ -580,30 +602,26 @@ static MXReactionRelation *MXSQLiteRelationFromRow(MXSQLiteStatement *statement)
     {
         MXLogError(@"[MXSQLiteAggregationsStore] write failed, will retry");
     }
-    if (committed)
-    {
-        // Отложенное (нет строки `room`) — обратно в накладку, если эта партия всё ещё самая новая для ключа. До
-        // снятия партии: иначе между снятием и возвратом чтение его не увидит.
-        [deferredCounts enumerateKeysAndObjectsUsingBlock:^(NSArray<NSString *> *key, id value, BOOL *stop) {
-            if ([self.counts objectForKey:key] == value)
-            {
-                [self.counts setObject:value forKey:key];
-            }
-        }];
-        [deferredRelations enumerateKeysAndObjectsUsingBlock:^(NSString *key, id value, BOOL *stop) {
-            if ([self.relations objectForKey:key] == value)
-            {
-                [self.relations setObject:value forKey:key];
-            }
-        }];
-    }
-    [self.counts finishOldestCommitted:committed];
-    [self.relations finishOldestCommitted:committed];
-    if (!committed)
+    // Отложенное (нет строки `room`) атомарно возвращается в `pending`, если ключ не переписали после `take`.
+    NSSet<NSArray<NSString *> *> *requeueCounts = (committed && deferredCounts.count) ? [NSSet setWithArray:deferredCounts.allKeys] : nil;
+    NSSet<NSString *> *requeueRelations = (committed && deferredRelations.count) ? [NSSet setWithArray:deferredRelations.allKeys] : nil;
+    [self.counts finishOldestCommitted:committed requeueKeys:requeueCounts];
+    [self.relations finishOldestCommitted:committed requeueKeys:requeueRelations];
+    if (clear)
     {
         os_unfair_lock_lock(&_stateLock);
-        _pendingDeleteAll = _pendingDeleteAll || clear;
+        if (_inflightDeleteAll > 0)
+        {
+            _inflightDeleteAll -= 1;
+        }
+        if (!committed)
+        {
+            _pendingDeleteAll = YES;
+        }
         os_unfair_lock_unlock(&_stateLock);
+    }
+    if (!committed)
+    {
         return;
     }
     if (deferredCounts.count || deferredRelations.count)

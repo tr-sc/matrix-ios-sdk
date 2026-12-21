@@ -3012,6 +3012,12 @@ static BOOL MXFileStorePrepareRollbackDirectory(NSURL *url, NSError **error)
     return [[container URLByAppendingPathComponent:kMXFileStoreFolder isDirectory:YES] URLByAppendingPathComponent:userId isDirectory:YES];
 }
 
++ (BOOL)hasPendingRecoveryAtURL:(NSURL *)fileStoreURL
+{
+    NSURL *backup = [fileStoreURL URLByAppendingPathComponent:kMXFileStoreBackupFolder isDirectory:YES];
+    return [NSFileManager.defaultManager fileExistsAtPath:backup.path];
+}
+
 + (NSArray<NSURL *> *)localDataRoomDirectoriesAtURL:(NSURL *)fileStoreURL error:(NSError **)error
 {
     NSURL *roomsURL = [fileStoreURL URLByAppendingPathComponent:kMXFileStoreRoomsFolder isDirectory:YES];

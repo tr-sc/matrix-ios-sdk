@@ -15,17 +15,21 @@ NS_ASSUME_NONNULL_BEGIN
 @protocol MXSQLiteEventsEnumeratorSource <NSObject>
 
 /**
- Строки непрерывного куска ленты строго ниже `order`, от новых к старым, не больше `limit`.
+ Строки непрерывного куска ленты строго ниже `(order, sub)`, от новых к старым, не больше `limit`.
  @param reachedEnd YES — ниже больше ничего нет в этом куске: дыра или начало истории.
  */
 - (NSArray<MXSQLiteEventRow *> *)enumeratorRowsInRoom:(NSString *)roomId
                                            belowOrder:(int64_t)order
+                                             belowSub:(int64_t)sub
                                                 limit:(NSUInteger)limit
                                                 types:(nullable NSSet<NSString *> *)types
                                            reachedEnd:(BOOL *)reachedEnd;
 
-/// Сколько строк непрерывного куска строго ниже `order` (до дыры).
-- (NSUInteger)enumeratorCountInRoom:(NSString *)roomId belowOrder:(int64_t)order types:(nullable NSSet<NSString *> *)types;
+/// Сколько строк непрерывного куска строго ниже `(order, sub)` (до дыры).
+- (NSUInteger)enumeratorCountInRoom:(NSString *)roomId
+                         belowOrder:(int64_t)order
+                           belowSub:(int64_t)sub
+                              types:(nullable NSSet<NSString *> *)types;
 
 @end
 

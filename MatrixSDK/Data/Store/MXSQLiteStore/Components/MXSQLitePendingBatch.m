@@ -176,6 +176,7 @@ static NSDictionary *MXSQLiteJSONObject(NSData *data)
     {
         _minOrder = INT64_MIN;
         _maxOrder = INT64_MAX;
+        _minExclusiveTs = INT64_MIN;
     }
     return self;
 }
@@ -185,6 +186,13 @@ static NSDictionary *MXSQLiteJSONObject(NSData *data)
     MXSQLiteEventFilter *copy = [MXSQLiteEventFilter new];
     copy.minOrder = _minOrder;
     copy.maxOrder = _maxOrder;
+    copy.hasAfterPosition = _hasAfterPosition;
+    copy.afterOrder = _afterOrder;
+    copy.afterSub = _afterSub;
+    copy.hasBeforePosition = _hasBeforePosition;
+    copy.beforeOrder = _beforeOrder;
+    copy.beforeSub = _beforeSub;
+    copy.minExclusiveTs = _minExclusiveTs;
     copy.types = _types;
     copy.threadScope = _threadScope;
     copy.threadId = _threadId;
@@ -203,6 +211,9 @@ static NSDictionary *MXSQLiteJSONObject(NSData *data)
 {
     if (_eventId && ![row.eventId isEqualToString:_eventId]) return NO;
     if (row.ord < _minOrder || row.ord > _maxOrder) return NO;
+    if (_hasAfterPosition && (row.ord < _afterOrder || (row.ord == _afterOrder && row.sub <= _afterSub))) return NO;
+    if (_hasBeforePosition && (row.ord > _beforeOrder || (row.ord == _beforeOrder && row.sub >= _beforeSub))) return NO;
+    if (_minExclusiveTs != INT64_MIN && row.ts <= _minExclusiveTs) return NO;
     if (_types && ![_types containsObject:row.type]) return NO;
     switch (_threadScope)
     {
@@ -244,6 +255,21 @@ static NSDictionary *MXSQLiteJSONObject(NSData *data)
     }
     if (_minOrder != INT64_MIN) [sql appendFormat:@" AND ord >= %@", param(@(_minOrder))];
     if (_maxOrder != INT64_MAX) [sql appendFormat:@" AND ord <= %@", param(@(_maxOrder))];
+    if (_hasAfterPosition)
+    {
+        NSString *pOrd = param(@(_afterOrder));
+        NSString *pOrdEq = param(@(_afterOrder));
+        NSString *pSub = param(@(_afterSub));
+        [sql appendFormat:@" AND (ord > %@ OR (ord = %@ AND sub > %@))", pOrd, pOrdEq, pSub];
+    }
+    if (_hasBeforePosition)
+    {
+        NSString *pOrd = param(@(_beforeOrder));
+        NSString *pOrdEq = param(@(_beforeOrder));
+        NSString *pSub = param(@(_beforeSub));
+        [sql appendFormat:@" AND (ord < %@ OR (ord = %@ AND sub < %@))", pOrd, pOrdEq, pSub];
+    }
+    if (_minExclusiveTs != INT64_MIN) [sql appendFormat:@" AND ts > %@", param(@(_minExclusiveTs))];
     if (_types)
     {
         NSMutableArray *placeholders = [NSMutableArray array];
@@ -511,13 +537,25 @@ static NSDictionary *MXSQLiteJSONObject(NSData *data)
                 [s bindText:row.eventId at:2];
             } error:error]) return NO;
         }
-        // Позиция занята другим событием (временный ord) — освободить, иначе UNIQUE(event_pos) откатит весь коммит.
-        if (![connection run:@"DELETE FROM event WHERE rid = ?1 AND ord = ?2 AND sub = ?3 AND event_id <> ?4" bind:^(MXSQLiteStatement *s) {
+        // Позиция занята другим событием с тем же `ord` — сдвигаем `sub` выше существующих, не удаляя чужую строку.
+        int64_t sub = row.sub;
+        NSNumber *collision = [connection query:@"SELECT 1 FROM event WHERE rid = ?1 AND ord = ?2 AND sub = ?3 AND event_id <> ?4 LIMIT 1"
+                                           bind:^(MXSQLiteStatement *s) {
             [s bindInt64:rid at:1];
             [s bindInt64:row.ord at:2];
-            [s bindInt64:row.sub at:3];
+            [s bindInt64:sub at:3];
             [s bindText:row.eventId at:4];
-        } error:error]) return NO;
+        } row:^id(MXSQLiteStatement *s) { return @1; } error:error].firstObject;
+        if (collision)
+        {
+            NSNumber *maxSub = [connection query:@"SELECT MAX(sub) FROM event WHERE rid = ?1 AND ord = ?2 AND event_id <> ?3"
+                                            bind:^(MXSQLiteStatement *s) {
+                [s bindInt64:rid at:1];
+                [s bindInt64:row.ord at:2];
+                [s bindText:row.eventId at:3];
+            } row:^id(MXSQLiteStatement *s) { return @([s int64At:0]); } error:error].firstObject;
+            sub = maxSub ? maxSub.longLongValue + 1 : sub + 1;
+        }
         NSData *clear = row.clearData;
         if (![connection run:@"INSERT INTO event (rid, ord, sub, event_id, type, sender, state_key, ts, thread_id, rel_type, "
                               "relates_to, txn_id, flags, json, clear) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) "
@@ -525,11 +563,13 @@ static NSDictionary *MXSQLiteJSONObject(NSData *data)
                               "type = excluded.type, sender = excluded.sender, state_key = excluded.state_key, ts = excluded.ts, "
                               "thread_id = excluded.thread_id, rel_type = excluded.rel_type, relates_to = excluded.relates_to, "
                               "txn_id = COALESCE(excluded.txn_id, event.txn_id), flags = excluded.flags, json = excluded.json, "
-                              "clear = CASE WHEN (excluded.flags & 2) <> 0 THEN NULL ELSE COALESCE(excluded.clear, event.clear) END"
+                              "clear = CASE WHEN (excluded.flags & 2) <> 0 THEN NULL ELSE COALESCE(excluded.clear, event.clear) END "
+                              // Другое соединение могло зафиксировать удаление после подготовки этой пачки.
+                              "WHERE (event.flags & 2) = 0"
                          bind:^(MXSQLiteStatement *s) {
             [s bindInt64:rid at:1];
             [s bindInt64:row.ord at:2];
-            [s bindInt64:row.sub at:3];
+            [s bindInt64:sub at:3];
             [s bindText:row.eventId at:4];
             [s bindText:row.type at:5];
             [s bindText:row.sender at:6];

@@ -116,4 +116,20 @@ final class MXSQLiteReceiptStoreTests: XCTestCase {
         XCTAssertEqual(harness.count("SELECT COUNT(*) FROM receipt"), 0)
         XCTAssertNil(harness.store.getReceiptInRoom(roomId, threadId: kMXEventTimelineMain, forUserId: "@a:x"))
     }
+
+    func testNewestReceiptTimestampExcludesSelfAndCombinesDatabaseAndOverlay() throws {
+        harness.store.storeReceipt(receipt("@me:x", "$e1", ts: 500, thread: kMXEventTimelineMain), inRoom: roomId)
+        harness.store.storeReceipt(receipt("@peer1:x", "$e1", ts: 200, thread: kMXEventTimelineMain), inRoom: roomId)
+        harness.commit()
+
+        let reopened = try harness.reopen()
+        XCTAssertEqual(reopened.newestReceiptTimestamp(inRoom: roomId, excludingUserId: "@me:x"), 200)
+        XCTAssertEqual(reopened.newestReceiptTimestamp(inRoom: roomId, excludingUserId: nil), 500)
+
+        // Незакоммиченная квитанция в накладке учитывается сразу, но своя по-прежнему исключается.
+        reopened.storeReceipt(receipt("@me:x", "$e2", ts: 900, thread: kMXEventTimelineMain), inRoom: roomId)
+        reopened.storeReceipt(receipt("@peer2:x", "$e2", ts: 350, thread: "$thread"), inRoom: roomId)
+        XCTAssertEqual(reopened.newestReceiptTimestamp(inRoom: roomId, excludingUserId: "@me:x"), 350)
+        XCTAssertEqual(reopened.newestReceiptTimestamp(inRoom: "!unknown:x", excludingUserId: "@me:x"), 0)
+    }
 }

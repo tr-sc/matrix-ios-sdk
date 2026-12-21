@@ -15,8 +15,9 @@
     NSSet<NSString *> *_types;
     /// Ещё не отданные строки, от новых к старым.
     NSMutableArray<MXSQLiteEventRow *> *_buffer;
-    /// Нижний ord уже выбранного: следующая выборка — строго ниже.
-    int64_t _cursor;
+    /// Нижняя пара `(ord, sub)` уже выбранного: следующая выборка — строго ниже.
+    int64_t _cursorOrd;
+    int64_t _cursorSub;
     BOOL _reachedEnd;
 }
 
@@ -34,7 +35,8 @@
         _roomId = [roomId copy];
         _types = [types copy];
         _buffer = [NSMutableArray array];
-        _cursor = INT64_MAX;
+        _cursorOrd = INT64_MAX;
+        _cursorSub = INT64_MAX;
     }
     return self;
 }
@@ -44,11 +46,18 @@
     if (_buffer.count) return YES;
     if (_reachedEnd) return NO;
     BOOL reachedEnd = NO;
-    NSArray<MXSQLiteEventRow *> *rows = [_source enumeratorRowsInRoom:_roomId belowOrder:_cursor
+    NSArray<MXSQLiteEventRow *> *rows = [_source enumeratorRowsInRoom:_roomId
+                                                           belowOrder:_cursorOrd
+                                                             belowSub:_cursorSub
                                                                 limit:MXSQLiteEventsEnumerator.pageSize
-                                                                types:_types reachedEnd:&reachedEnd];
+                                                                types:_types
+                                                           reachedEnd:&reachedEnd];
     [_buffer addObjectsFromArray:rows];
-    if (rows.count) _cursor = rows.lastObject.ord;
+    if (rows.count)
+    {
+        _cursorOrd = rows.lastObject.ord;
+        _cursorSub = rows.lastObject.sub;
+    }
     _reachedEnd = reachedEnd || rows.count == 0;
     return _buffer.count > 0;
 }
@@ -94,7 +103,7 @@
 - (NSUInteger)remaining
 {
     if (_reachedEnd) return _buffer.count;
-    return _buffer.count + [_source enumeratorCountInRoom:_roomId belowOrder:_cursor types:_types];
+    return _buffer.count + [_source enumeratorCountInRoom:_roomId belowOrder:_cursorOrd belowSub:_cursorSub types:_types];
 }
 
 @end

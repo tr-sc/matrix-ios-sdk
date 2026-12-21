@@ -127,4 +127,13 @@ final class MXSQLiteTrscUnreadTests: XCTestCase {
         restored.markAllAsReadLocally()
         XCTAssertEqual(restored.trscUnreadCount, 0)
     }
+
+    func testMissingReceiptEventFallsBackToReceiptTimestamp() {
+        sync([event(10), event(20), event(30)])
+        // Событие квитанции отсутствует локально, но время квитанции известно: считаем строго новее.
+        readUpTo("$not-stored", ts: 1_700_000_000_010)
+        XCTAssertEqual(count(), 2)
+        harness.commit()
+        XCTAssertEqual(count(), 2)
+    }
 }

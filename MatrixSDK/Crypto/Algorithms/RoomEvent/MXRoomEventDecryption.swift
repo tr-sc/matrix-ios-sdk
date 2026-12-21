@@ -43,11 +43,13 @@ actor MXRoomEventDecryption: MXRoomEventDecrypting {
     typealias EventId = String
         
     private let handler: MXCryptoRoomEventDecrypting
+    private weak var session: MXSession?
     private var undecryptedEvents: [SessionId: [EventId: MXEvent]]
     private let log = MXNamedLog(name: "MXRoomEventDecryption")
     
-    init(handler: MXCryptoRoomEventDecrypting) {
+    init(handler: MXCryptoRoomEventDecrypting, session: MXSession? = nil) {
         self.handler = handler
+        self.session = session
         self.undecryptedEvents = [:]
     }
     
@@ -171,9 +173,11 @@ actor MXRoomEventDecryption: MXRoomEventDecrypting {
             results.append((event, result))
         }
         
-        Task { [results] in
-            await MainActor.run {
-                for (event, result) in results {
+        Task { @MainActor [results, weak session] in
+            for (event, result) in results {
+                if let session {
+                    session.applyDecryptionResult(result, to: event)
+                } else {
                     event.setClearData(result)
                 }
             }

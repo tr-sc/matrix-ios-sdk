@@ -193,6 +193,8 @@ typedef NS_OPTIONS(NSInteger, MXFileStorePreloadOptions)
 @interface MXFileStore (LocalDataMigration)
 
 + (NSURL *)accountFolderURLForUserId:(NSString *)userId;
+/// После прерванного коммита единственная копия исходящих может оставаться в backup.
++ (BOOL)hasPendingRecoveryAtURL:(NSURL *)fileStoreURL NS_SWIFT_NAME(hasPendingRecovery(at:));
 + (nullable NSArray<NSURL *> *)localDataRoomDirectoriesAtURL:(NSURL *)fileStoreURL error:(NSError **)error;
 + (nullable NSAttributedString *)localDraftInRoomAtURL:(NSURL *)roomURL error:(NSError **)error;
 + (nullable NSArray<MXEvent *> *)localOutgoingMessagesInRoomAtURL:(NSURL *)roomURL error:(NSError **)error;

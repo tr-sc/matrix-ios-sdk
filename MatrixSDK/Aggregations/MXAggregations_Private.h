@@ -41,6 +41,9 @@ NS_ASSUME_NONNULL_BEGIN
  */
 - (void)handleOriginalDataOfEvent:(MXEvent*)event;
 
+/// Обработать поздно расшифрованное событие (правка, реакция, ссылка) в контексте своей сессии.
+- (void)handleDecryptedEvent:(MXEvent *)event;
+
 /**
  Clear cached data for a room.
 

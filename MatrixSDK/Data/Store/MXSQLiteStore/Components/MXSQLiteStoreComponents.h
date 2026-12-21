@@ -167,6 +167,8 @@
 - (nonnull NSDictionary<NSString *, MXReceiptData *> *)getReceiptsInRoom:(nonnull NSString*)roomId forUserId:(nonnull NSString*)userId;
 - (nullable MXReceiptData *)getReceiptInRoom:(nonnull NSString*)roomId threadId:(nonnull NSString*)threadId forUserId:(nonnull NSString*)userId;
 - (void)loadReceiptsForRoom:(nonnull NSString *)roomId completion:(nullable void (^)(void))completion;
+/// Наибольший timestamp квитанции в комнате (любой тред) от пользователей, отличных от `excludedUserId`. 0 — квитанций нет.
+- (uint64_t)newestReceiptTimestampInRoom:(nonnull NSString *)roomId excludingUserId:(nullable NSString *)excludedUserId;
 
 - (void)setUnreadForRoom:(nonnull NSString*)roomId;
 - (void)resetUnreadForRoom:(nonnull NSString*)roomId;

@@ -56,6 +56,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// переписаны (ни в `pending`, ни в более новой партии).
 - (void)finishOldestCommitted:(BOOL)committed;
 
+/// Как `finishOldestCommitted:`, но при YES перечисленные ключи не попали в базу (отложены) и атомарно возвращаются
+/// в `pending`, если не были переписаны в `pending` или более новой партии.
+- (void)finishOldestCommitted:(BOOL)committed requeueKeys:(nullable NSSet<KeyType> *)requeueKeys;
+
 /// Забыть ключи (во всех слоях), для которых `test` вернул YES.
 - (void)removeKeysPassingTest:(BOOL (NS_NOESCAPE ^)(KeyType key))test;
 

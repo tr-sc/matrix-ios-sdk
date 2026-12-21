@@ -266,6 +266,57 @@ static NSString *MXSQLiteThreadIdentifier(NSString *column)
     }
 }
 
+- (uint64_t)newestReceiptTimestampInRoom:(NSString *)roomId excludingUserId:(NSString *)excludedUserId
+{
+    // Снимок накладки берём до чтения базы, чтобы параллельный коммит не потерял свежую квитанцию.
+    NSDictionary<NSArray *, MXReceiptData *> *overlay = [self overlayInRoom:roomId];
+    uint64_t newest = 0;
+    if (self.context.database)
+    {
+        MXSQLiteRoomRegistry *rooms = self.context.rooms;
+        NSNumber *maxTs = [self.context.database read:^id(MXSQLiteConnection *connection) {
+            int64_t rid = [rooms ridForRoomId:roomId connection:connection];
+            if (rid == MXSQLiteNoRoom)
+            {
+                return nil;
+            }
+            NSString *sql = excludedUserId.length
+                ? @"SELECT MAX(ts) FROM receipt WHERE rid = ?1 AND user_id <> ?2"
+                : @"SELECT MAX(ts) FROM receipt WHERE rid = ?1";
+            return [connection query:sql
+                                bind:^(MXSQLiteStatement *statement) {
+                                    [statement bindInt64:rid at:1];
+                                    if (excludedUserId.length)
+                                    {
+                                        [statement bindText:excludedUserId at:2];
+                                    }
+                                }
+                                 row:^id(MXSQLiteStatement *statement) {
+                                     return [statement isNullAt:0] ? nil : @([statement int64At:0]);
+                                 }
+                               error:nil].firstObject;
+        }];
+        if (maxTs && maxTs.longLongValue > 0)
+        {
+            newest = (uint64_t)maxTs.longLongValue;
+        }
+    }
+    for (NSArray *key in overlay)
+    {
+        NSString *userId = key[2];
+        if (excludedUserId.length && [userId isEqualToString:excludedUserId])
+        {
+            continue;
+        }
+        MXReceiptData *receipt = overlay[key];
+        if (receipt.ts > newest)
+        {
+            newest = receipt.ts;
+        }
+    }
+    return newest;
+}
+
 #pragma mark - Marked unread
 
 - (void)setUnreadForRoom:(NSString *)roomId

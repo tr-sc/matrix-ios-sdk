@@ -64,15 +64,8 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
         _takenGroups = [NSMutableArray array];
         _lock = [NSRecursiveLock new];
         _lock.name = @"MXSQLiteEventStore";
-        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(onDidDecryptEvent:)
-                                                   name:kMXEventDidDecryptNotification object:nil];
     }
     return self;
-}
-
-- (void)dealloc
-{
-    [NSNotificationCenter.defaultCenter removeObserver:self];
 }
 
 #pragma mark - Overlay plumbing
@@ -358,10 +351,40 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
     MXSQLiteEventFilter *filter = [self filterForSpace:space types:types];
     filter.minOrder = below ? below.upperOrder : INT64_MIN;
     filter.maxOrder = top;
-    NSArray<MXSQLiteEventRow *> *rows = [self rowsInRoom:roomId filter:filter descending:YES
-                                                   limit:limit == NSUIntegerMax ? limit : limit + 1 layers:layers];
-    segment.more = rows.count > limit;
-    if (segment.more) rows = [rows subarrayWithRange:NSMakeRange(rows.count - limit, limit)];
+    NSArray<MXSQLiteEventRow *> *allRows = [self rowsInRoom:roomId filter:filter descending:YES
+                                                      limit:limit == NSUIntegerMax ? limit : limit + 1 layers:layers];
+    NSArray<MXSQLiteEventRow *> *rows = allRows;
+    BOOL more = allRows.count > limit;
+    if (more)
+    {
+        rows = [allRows subarrayWithRange:NSMakeRange(allRows.count - limit, limit)];
+        MXSQLiteEventRow *dropped = allRows[allRows.count - limit - 1];
+        if (rows.count && dropped.ord == rows.firstObject.ord)
+        {
+            // Граница страницы прошла внутри группы с равным `ord`: добираем остаток группы,
+            // чтобы следующий вызов `beforeOrder:` не потерял события с тем же `ord`.
+            MXSQLiteEventFilter *sameOrd = [self filterForSpace:space types:types];
+            sameOrd.minOrder = dropped.ord;
+            sameOrd.maxOrder = dropped.ord;
+            sameOrd.hasBeforePosition = YES;
+            sameOrd.beforeOrder = dropped.ord;
+            sameOrd.beforeSub = rows.firstObject.sub;
+            NSArray<MXSQLiteEventRow *> *extra = [self rowsInRoom:roomId filter:sameOrd descending:NO limit:NSUIntegerMax layers:layers];
+            if (extra.count) rows = [extra arrayByAddingObjectsFromArray:rows];
+            if (dropped.ord == INT64_MIN || (below && dropped.ord <= below.upperOrder))
+            {
+                more = NO;
+            }
+            else
+            {
+                MXSQLiteEventFilter *lowerCheck = [self filterForSpace:space types:types];
+                lowerCheck.minOrder = below ? below.upperOrder : INT64_MIN;
+                lowerCheck.maxOrder = dropped.ord - 1;
+                more = [self rowsInRoom:roomId filter:lowerCheck descending:YES limit:1 layers:layers].count > 0;
+            }
+        }
+    }
+    segment.more = more;
     segment.rows = rows;
     segment.holeBelow = segment.more ? nil : below;
     segment.reachedStart = !segment.more && !below;
@@ -392,10 +415,39 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
     MXSQLiteEventFilter *filter = [self filterForSpace:space types:types];
     filter.minOrder = bottom;
     filter.maxOrder = above ? above.lowerOrder : INT64_MAX;
-    NSArray<MXSQLiteEventRow *> *rows = [self rowsInRoom:roomId filter:filter descending:NO
-                                                   limit:limit == NSUIntegerMax ? limit : limit + 1 layers:layers];
-    segment.more = rows.count > limit;
-    if (segment.more) rows = [rows subarrayWithRange:NSMakeRange(0, limit)];
+    NSArray<MXSQLiteEventRow *> *allRows = [self rowsInRoom:roomId filter:filter descending:NO
+                                                      limit:limit == NSUIntegerMax ? limit : limit + 1 layers:layers];
+    NSArray<MXSQLiteEventRow *> *rows = allRows;
+    BOOL more = allRows.count > limit;
+    if (more)
+    {
+        rows = [allRows subarrayWithRange:NSMakeRange(0, limit)];
+        MXSQLiteEventRow *dropped = allRows[limit];
+        if (rows.count && dropped.ord == rows.lastObject.ord)
+        {
+            // Не разрываем группу с равным `ord`, чтобы следующий `afterOrder:` не пропустил хвост.
+            MXSQLiteEventFilter *sameOrd = [self filterForSpace:space types:types];
+            sameOrd.minOrder = dropped.ord;
+            sameOrd.maxOrder = dropped.ord;
+            sameOrd.hasAfterPosition = YES;
+            sameOrd.afterOrder = dropped.ord;
+            sameOrd.afterSub = rows.lastObject.sub;
+            NSArray<MXSQLiteEventRow *> *extra = [self rowsInRoom:roomId filter:sameOrd descending:NO limit:NSUIntegerMax layers:layers];
+            if (extra.count) rows = [rows arrayByAddingObjectsFromArray:extra];
+            if (dropped.ord == INT64_MAX || (above && dropped.ord >= above.lowerOrder))
+            {
+                more = NO;
+            }
+            else
+            {
+                MXSQLiteEventFilter *upperCheck = [self filterForSpace:space types:types];
+                upperCheck.minOrder = dropped.ord + 1;
+                upperCheck.maxOrder = above ? above.lowerOrder : INT64_MAX;
+                more = [self rowsInRoom:roomId filter:upperCheck descending:NO limit:1 layers:layers].count > 0;
+            }
+        }
+    }
+    segment.more = more;
     segment.rows = rows;
     segment.holeAbove = segment.more ? nil : above;
     segment.reachedLive = !segment.more && !above;
@@ -475,11 +527,20 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
 /// рядом с краем, куда событие пришло (sub отличает её от настоящего ord).
 - (MXSQLiteEventRow *)rowForEvent:(MXEvent *)event roomId:(NSString *)roomId direction:(MXTimelineDirection)direction
 {
+    MXSQLiteEventRow *existing = [self rowWithEventId:event.eventId inRoom:roomId];
     if (event.hasTrscOrder)
     {
-        return [[MXSQLiteEventRow alloc] initWithEvent:event roomId:roomId ord:event.trscOrder sub:0 exact:YES];
+        int64_t ord = event.trscOrder;
+        if (existing && existing.ord == ord && existing.exactOrder)
+        {
+            return [[MXSQLiteEventRow alloc] initWithEvent:event roomId:roomId ord:ord sub:existing.sub exact:YES];
+        }
+        // Если на этом `ord` уже лежит другое событие, сдвигаем `sub` выше, чтобы не затирать соседа.
+        MXSQLiteEventFilter *sameOrder = [MXSQLiteEventFilter filterFromOrder:ord toOrder:ord];
+        MXSQLiteEventRow *topSibling = [self rowsInRoom:roomId filter:sameOrder descending:YES limit:1 layers:_layers].lastObject;
+        int64_t sub = (topSibling && ![topSibling.eventId isEqualToString:event.eventId]) ? topSibling.sub + 1 : 0;
+        return [[MXSQLiteEventRow alloc] initWithEvent:event roomId:roomId ord:ord sub:sub exact:YES];
     }
-    MXSQLiteEventRow *existing = [self rowWithEventId:event.eventId inRoom:roomId];
     if (existing)
     {
         return [[MXSQLiteEventRow alloc] initWithEvent:event roomId:roomId ord:existing.ord sub:existing.sub exact:existing.exactOrder];
@@ -687,20 +748,13 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
     if (!event.eventId.length || !roomId.length) return;
     [_lock lock];
     MXSQLiteEventRow *existing = [self rowWithEventId:event.eventId inRoom:roomId];
-    if (existing)
+    // Удаление необратимо, даже если расшифровка исходного события завершилась позже.
+    if (existing && !(existing.flags & MXSQLiteEventFlagRedacted))
     {
         [self putRow:[[MXSQLiteEventRow alloc] initWithEvent:event roomId:roomId ord:existing.ord sub:existing.sub exact:existing.exactOrder]
               roomId:roomId];
     }
     [_lock unlock];
-}
-
-- (void)onDidDecryptEvent:(NSNotification *)notification
-{
-    MXEvent *event = notification.object;
-    if (![event isKindOfClass:MXEvent.class] || !event.roomId.length || !event.eventId.length) return;
-    // Поздняя расшифровка (после ошибки): обновить `clear` и тип строки, если событие у нас есть.
-    [self replaceEvent:event inRoom:event.roomId];
 }
 
 - (BOOL)eventExistsWithEventId:(NSString *)eventId inRoom:(NSString *)roomId
@@ -760,29 +814,50 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
 
 - (NSArray<MXSQLiteEventRow *> *)enumeratorRowsInRoom:(NSString *)roomId
                                            belowOrder:(int64_t)order
+                                             belowSub:(int64_t)sub
                                                 limit:(NSUInteger)limit
                                                 types:(NSSet<NSString *> *)types
                                            reachedEnd:(BOOL *)reachedEnd
 {
-    int64_t top = order == INT64_MAX ? [self topPositionInRoom:roomId space:kMainSpace hole:NULL] : order - 1;
-    if (top == MXRoomHoleOpenStart)
+    NSArray *layers = [self snapshotLayers];
+    MXSQLiteHoleSet *holes = [self holeSetForRoom:roomId space:kMainSpace layers:layers];
+    int64_t top = order == INT64_MAX ? [self topPositionInRoom:roomId space:kMainSpace hole:NULL] : order;
+    if (top == MXRoomHoleOpenStart || [holes holeContainingOrder:top])
     {
         *reachedEnd = YES;
         return @[];
     }
-    MXSQLiteSegment *segment = [self segmentInRoom:roomId space:kMainSpace downFrom:top limit:limit types:types];
-    *reachedEnd = !segment.more;
-    return segment.rows.reverseObjectEnumerator.allObjects;
-}
-
-- (NSUInteger)enumeratorCountInRoom:(NSString *)roomId belowOrder:(int64_t)order types:(NSSet<NSString *> *)types
-{
-    int64_t top = order == INT64_MAX ? [self topPositionInRoom:roomId space:kMainSpace hole:NULL] : order - 1;
-    if (top == MXRoomHoleOpenStart) return 0;
-    MXSQLiteHoleSet *holes = [self holeSetForRoom:roomId space:kMainSpace layers:[self snapshotLayers]];
-    if ([holes holeContainingOrder:top]) return 0;
     MXRoomHole *below = [holes highestHoleAtOrBelowOrder:top];
     MXSQLiteEventFilter *filter = [MXSQLiteEventFilter filterFromOrder:below ? below.upperOrder : INT64_MIN toOrder:top];
+    if (order != INT64_MAX)
+    {
+        filter.hasBeforePosition = YES;
+        filter.beforeOrder = order;
+        filter.beforeSub = sub;
+    }
+    filter.types = types;
+    NSArray<MXSQLiteEventRow *> *rows = [self rowsInRoom:roomId filter:filter descending:YES
+                                                   limit:limit == NSUIntegerMax ? limit : limit + 1 layers:layers];
+    BOOL more = rows.count > limit;
+    if (more) rows = [rows subarrayWithRange:NSMakeRange(rows.count - limit, limit)];
+    *reachedEnd = !more;
+    return rows.reverseObjectEnumerator.allObjects;
+}
+
+- (NSUInteger)enumeratorCountInRoom:(NSString *)roomId belowOrder:(int64_t)order belowSub:(int64_t)sub types:(NSSet<NSString *> *)types
+{
+    NSArray *layers = [self snapshotLayers];
+    MXSQLiteHoleSet *holes = [self holeSetForRoom:roomId space:kMainSpace layers:layers];
+    int64_t top = order == INT64_MAX ? [self topPositionInRoom:roomId space:kMainSpace hole:NULL] : order;
+    if (top == MXRoomHoleOpenStart || [holes holeContainingOrder:top]) return 0;
+    MXRoomHole *below = [holes highestHoleAtOrBelowOrder:top];
+    MXSQLiteEventFilter *filter = [MXSQLiteEventFilter filterFromOrder:below ? below.upperOrder : INT64_MIN toOrder:top];
+    if (order != INT64_MAX)
+    {
+        filter.hasBeforePosition = YES;
+        filter.beforeOrder = order;
+        filter.beforeSub = sub;
+    }
     filter.types = types;
     return [self countRowsInRoom:roomId filter:filter];
 }
@@ -808,8 +883,25 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
     MXReceiptData *receipt = [store getReceiptInRoom:roomId threadId:main ? kMXEventTimelineMain : threadId forUserId:userId];
     if (!receipt.eventId) return nil;
     MXSQLiteEventRow *anchor = [self rowWithEventId:receipt.eventId inRoom:roomId];
-    if (!anchor || anchor.ord == INT64_MAX) return nil;
-    MXSQLiteEventFilter *filter = [MXSQLiteEventFilter filterFromOrder:anchor.ord + 1 toOrder:INT64_MAX];
+    MXSQLiteEventFilter *filter;
+    if (anchor)
+    {
+        if (anchor.ord == INT64_MAX && anchor.sub == INT64_MAX) return nil;
+        filter = [MXSQLiteEventFilter new];
+        filter.hasAfterPosition = YES;
+        filter.afterOrder = anchor.ord;
+        filter.afterSub = anchor.sub;
+    }
+    else if (receipt.ts > 0)
+    {
+        // События квитанции нет в локальной базе (например, за дырой истории) — считаем по времени квитанции.
+        filter = [MXSQLiteEventFilter new];
+        filter.minExclusiveTs = (int64_t)receipt.ts;
+    }
+    else
+    {
+        return nil;
+    }
     filter.types = types ? [NSSet setWithArray:types] : nil;
     filter.excludedSender = userId;
     filter.threadScope = main ? MXSQLiteThreadScopeMain : MXSQLiteThreadScopeThread;
@@ -1178,8 +1270,10 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
     {
         MXSQLiteEventRow *anchor = [self rowWithEventId:eventId inRoom:roomId];
         if (!anchor) return NSNotFound;
-        if (anchor.ord == INT64_MAX) return 0;
-        filter.minOrder = anchor.ord + 1;
+        if (anchor.ord == INT64_MAX && anchor.sub == INT64_MAX) return 0;
+        filter.hasAfterPosition = YES;
+        filter.afterOrder = anchor.ord;
+        filter.afterSub = anchor.sub;
     }
     filter.types = types;
     filter.excludedSender = userId;
@@ -1250,6 +1344,19 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
     [_lock unlock];
 }
 
+/// Ответ истории мог задержаться до удаления события. Для расчёта границ берём позицию
+/// сохранённой строки, а её содержимое оставляем удалённым. Вызывается под замком.
+- (NSString *)insertHistoryEvent:(MXEvent *)event roomId:(NSString *)roomId direction:(MXTimelineDirection)direction row:(MXSQLiteEventRow **)rowOut
+{
+    MXSQLiteEventRow *existing = [self rowWithEventId:event.eventId inRoom:roomId];
+    if (existing.flags & MXSQLiteEventFlagRedacted)
+    {
+        *rowOut = existing;
+        return nil;
+    }
+    return [self insertEvent:event roomId:roomId direction:direction row:rowOut];
+}
+
 /// Вставить события ответа и поправить дыру. Общая часть `applyPage:` и прокладки `applyHistoryGap:`.
 - (void)applyEvents:(NSArray<MXEvent *> *)events toHole:(MXRoomHole *)hole direction:(MXTimelineDirection)direction endToken:(NSString *)end
 {
@@ -1263,7 +1370,7 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
     {
         if (!event.eventId.length) continue;
         MXSQLiteEventRow *row;
-        NSString *txnId = [self insertEvent:event roomId:roomId direction:direction row:&row];
+        NSString *txnId = [self insertHistoryEvent:event roomId:roomId direction:direction row:&row];
         if (txnId) [txnIds addObject:txnId];
         if (row.exactOrder) [orders addObject:@(row.ord)];
     }
@@ -1375,7 +1482,7 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
     {
         if (!event.eventId.length) continue;
         MXSQLiteEventRow *row;
-        NSString *txnId = [self insertEvent:event roomId:roomId direction:MXTimelineDirectionBackwards row:&row];
+        NSString *txnId = [self insertHistoryEvent:event roomId:roomId direction:MXTimelineDirectionBackwards row:&row];
         if (txnId) [txnIds addObject:txnId];
         if (!row.exactOrder) continue;
         low = MIN(low, row.ord);

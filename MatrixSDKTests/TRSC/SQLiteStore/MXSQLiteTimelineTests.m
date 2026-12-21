@@ -328,6 +328,44 @@ static int64_t TrscFakeNowMs(void)
     return [_server.requests filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF BEGINSWITH 'messages'"]];
 }
 
+- (void)testSessionPersistsSuccessfulRetryForItsOwnStore
+{
+    NSMutableDictionary *json = [[_server appendMessage:1 thread:nil sender:kPeer txnId:nil] mutableCopy];
+    json[@"type"] = @"m.room.encrypted";
+    json[@"content"] = @{@"algorithm": @"m.megolm.v1.aes-sha2", @"ciphertext": @"AAAA"};
+    MXEvent *event = [MXEvent modelFromJSON:json];
+    event.decryptionError = [NSError errorWithDomain:@"test" code:1 userInfo:nil];
+    [_store storeEventForRoom:kRoomId event:event direction:MXTimelineDirectionForwards];
+    [self commit];
+
+    MXEventDecryptionResult *result = [MXEventDecryptionResult new];
+    result.clearEvent = @{@"type": @"m.room.message", @"content": @{@"msgtype": @"m.text", @"body": @"secret"}};
+    [_session applyDecryptionResult:result toEvent:event];
+    [self commit];
+    XCTAssertEqualObjects([_store eventWithEventId:event.eventId inRoom:kRoomId].content[@"body"], @"secret");
+}
+
+- (void)testSyncRedactsPreviouslyStoredPushWithoutSeparateRedactionEvent
+{
+    [_server appendMessagesFrom:1 to:1];
+    [self sync:[_server syncFrom:1 to:1 limited:NO]];
+    NSDictionary *json = [_server appendMessage:2 thread:nil sender:kPeer txnId:nil];
+    MXEvent *push = [MXEvent modelFromJSON:json];
+    XCTAssertTrue([_store insertPushEvent:push inRoom:kRoomId error:nil]);
+    XCTAssertNotNil([_store eventWithEventId:push.eventId inRoom:kRoomId].content[@"body"]);
+
+    NSMutableDictionary *redacted = [json mutableCopy];
+    redacted[@"content"] = @{};
+    redacted[@"unsigned"] = @{@"trsc.count": @"2", @"redacted_because": @{@"type": @"m.room.redaction", @"redacts": push.eventId}};
+    _server.history[1] = redacted;
+    [self sync:[_server syncFrom:2 to:2 limited:NO]];
+
+    MXEvent *stored = [_store eventWithEventId:push.eventId inRoom:kRoomId];
+    XCTAssertTrue(stored.isRedactedEvent);
+    XCTAssertNil(stored.content[@"body"]);
+    XCTAssertEqual(stored.trscOrder, 2);
+}
+
 #pragma mark Back pagination through holes
 
 /// Первый синк ограничен: в базе 20 последних, ниже дыра до начала. Пагинация назад — сначала стор,

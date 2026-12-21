@@ -292,6 +292,15 @@
     }
 }
 
+- (void)handleDecryptedEvent:(MXEvent *)event
+{
+    if (!event || !event.clearEvent)
+    {
+        return;
+    }
+    [self handleEvent:event direction:MXTimelineDirectionForwards];
+}
+
 - (void)resetDataInRoom:(NSString *)roomId
 {
     [self.aggregatedReactionsUpdater resetDataInRoom:roomId];
@@ -301,46 +310,50 @@
 
 #pragma mark - Private methods
 
+- (void)handleEvent:(MXEvent *)event direction:(MXTimelineDirection)direction
+{
+    switch (event.eventType) {
+        case MXEventTypePollStart:
+        case MXEventTypeRoomMessage:
+            if (direction == MXTimelineDirectionForwards
+                && [event.relatesTo.relationType isEqualToString:MXEventRelationTypeReplace])
+            {
+                [self.aggregatedEditsUpdater handleReplace:event];
+            }
+            break;
+        case MXEventTypeReaction:
+            [self.aggregatedReactionsUpdater handleReaction:event direction:direction];
+            break;
+        case MXEventTypeRoomRedaction:
+            if (direction == MXTimelineDirectionForwards)
+            {
+                [self.aggregatedReactionsUpdater handleRedaction:event];
+            }
+            break;
+        case MXEventTypeBeaconInfo:
+            [self.beaconAggregations handleBeaconInfoWithEvent:event];
+            break;
+        case MXEventTypeBeacon:
+            if (direction == MXTimelineDirectionForwards)
+            {
+                [self.beaconAggregations handleBeaconWithEvent:event];
+            }
+            break;
+        default:
+            break;
+    }
+
+    if (direction == MXTimelineDirectionForwards
+        && [event.relatesTo.relationType isEqualToString:MXEventRelationTypeReference])
+    {
+        [self.aggregatedReferencesUpdater handleReference:event];
+    }
+}
+
 - (void)registerListener
 {
     [self.mxSession listenToEvents:^(MXEvent *event, MXTimelineDirection direction, id customObject) {
-
-        switch (event.eventType) {
-            case MXEventTypePollStart:
-            case MXEventTypeRoomMessage:
-                if (direction == MXTimelineDirectionForwards
-                    && [event.relatesTo.relationType isEqualToString:MXEventRelationTypeReplace])
-                {
-                    [self.aggregatedEditsUpdater handleReplace:event];
-                }
-                break;
-            case MXEventTypeReaction:
-                [self.aggregatedReactionsUpdater handleReaction:event direction:direction];
-                break;
-            case MXEventTypeRoomRedaction:
-                if (direction == MXTimelineDirectionForwards)
-                {
-                    [self.aggregatedReactionsUpdater handleRedaction:event];
-                }
-                break;
-            case MXEventTypeBeaconInfo:
-                [self.beaconAggregations handleBeaconInfoWithEvent:event];
-                break;
-            case MXEventTypeBeacon:
-                if (direction == MXTimelineDirectionForwards)
-                {
-                    [self.beaconAggregations handleBeaconWithEvent:event];
-                }
-                break;
-            default:
-                break;
-        }
-
-        if (direction == MXTimelineDirectionForwards
-            && [event.relatesTo.relationType isEqualToString:MXEventRelationTypeReference])
-        {
-            [self.aggregatedReferencesUpdater handleReference:event];
-        }
+        [self handleEvent:event direction:direction];
     }];
 }
 
