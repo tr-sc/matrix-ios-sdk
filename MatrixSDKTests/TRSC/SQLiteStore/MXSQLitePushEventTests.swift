@@ -153,6 +153,88 @@ final class MXSQLitePushEventTests: XCTestCase {
         app.close()
     }
 
+    private func encryptedPush(ciphertext: String = "AAAA") throws -> MXEvent {
+        try XCTUnwrap(MXEvent(fromJSON: [
+            "event_id": "$encrypted",
+            "room_id": room,
+            "type": "m.room.encrypted",
+            "sender": "@other:example.org",
+            "origin_server_ts": 1_700_000_000_050,
+            "content": ["algorithm": "m.megolm.v1.aes-sha2", "ciphertext": ciphertext, "session_id": "test"],
+            "unsigned": ["trsc.count": "50"]
+        ]))
+    }
+
+    private func applyDecryption(to encrypted: MXEvent) {
+        let result = MXEventDecryptionResult()
+        result.clearEvent = ["type": "m.room.message", "content": ["msgtype": "m.text", "body": "offline"]]
+        encrypted.setClearData(result)
+    }
+
+    func testDecryptedPushSurvivesColdOpenBeforeSync() throws {
+        let app = try openAppStore()
+        sync(app, [10, 20], limited: false)
+        app.flush()
+        app.close()
+
+        let nse = try openExtensionStore()
+        let encrypted = try encryptedPush()
+        try nse.insertPushEvent(encrypted, inRoom: room)
+        applyDecryption(to: encrypted)
+        XCTAssertEqual(encrypted.content["body"] as? String, "offline")
+        XCTAssertFalse(nse.savePushDecryption(encrypted, inRoom: "!other:example.org"))
+        XCTAssertTrue(nse.savePushDecryption(encrypted, inRoom: room))
+        XCTAssertFalse(nse.savePushDecryption(encrypted, inRoom: room))
+        nse.close()
+
+        let reopened = try openAppStore()
+        defer { reopened.close() }
+        let page = reopened.latestPage(inRoom: room, thread: nil, limit: 50, types: nil)
+        XCTAssertEqual(page.events.map(\.eventId), ["$encrypted"])
+        let stored = try XCTUnwrap(page.events.first)
+        XCTAssertTrue(stored.isEncrypted)
+        XCTAssertEqual(stored.content["body"] as? String, "offline")
+        XCTAssertEqual(holes(reopened), [[20, 50], [50, MXRoomHoleOpenEnd]])
+    }
+
+    func testLateKeyDoesNotRestoreRedactedOrDeletedPush() throws {
+        let app = try openAppStore()
+        defer { app.close() }
+        sync(app, [10], limited: false)
+        app.flush()
+        let nse = try openExtensionStore()
+        defer { nse.close() }
+        let encrypted = try encryptedPush()
+        try nse.insertPushEvent(encrypted, inRoom: room)
+
+        let other = try encryptedPush(ciphertext: "BBBB")
+        applyDecryption(to: other)
+        XCTAssertFalse(nse.savePushDecryption(other, inRoom: room))
+        XCTAssertNil(app.event(withEventId: "$encrypted", inRoom: room)?.clear)
+
+        let redaction = try XCTUnwrap(MXEvent(fromJSON: [
+            "event_id": "$redaction",
+            "room_id": room,
+            "type": "m.room.redaction",
+            "sender": "@other:example.org",
+            "origin_server_ts": 1_700_000_000_090,
+            "redacts": "$encrypted",
+            "unsigned": ["trsc.count": "90"]
+        ]))
+        app.storeEvent(forRoom: room, event: redaction, direction: .forwards)
+        app.flush()
+        applyDecryption(to: encrypted)
+        XCTAssertFalse(nse.savePushDecryption(encrypted, inRoom: room))
+        let stored = try XCTUnwrap(app.event(withEventId: "$encrypted", inRoom: room))
+        XCTAssertTrue(stored.isRedactedEvent())
+        XCTAssertNil(stored.clear)
+
+        app.deleteAllMessages(inRoom: room)
+        app.flush()
+        XCTAssertFalse(nse.savePushDecryption(encrypted, inRoom: room))
+        XCTAssertNil(app.event(withEventId: "$encrypted", inRoom: room))
+    }
+
     func testPushEventAfterACachedLiveEdgeKeepsTheAppConsistent() throws {
         let app = try openAppStore()
         sync(app, [10, 20], limited: false)

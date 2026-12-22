@@ -690,6 +690,7 @@
 		7410DBB2666149206DD7B946 /* MXSQLiteSchemaTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42EF36BE90EFDF843CB17FCA /* MXSQLiteSchemaTests.swift */; };
 		0F334BAD07402817EA7285D6 /* MXSQLiteDatabaseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF90CF4A70FE9A81FFB60C53 /* MXSQLiteDatabaseTests.swift */; };
 		0350D30CC603B5179880C4E0 /* MXSQLiteStoreFacadeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BAB1943DD1A8A0EC5C82821 /* MXSQLiteStoreFacadeTests.swift */; };
+		78489D2118E5958FD979404E /* MXSQLitePushEventTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BF5953A986C5EF258F71E39 /* MXSQLitePushEventTests.swift */; };
 		74761A9C7EC29CF63F185917 /* MXSQLiteStateStore.m in Sources */ = {isa = PBXBuildFile; fileRef = 36668E56E4B9EB1BF3B93DCE /* MXSQLiteStateStore.m */; };
 		750F366C7E3D4A627C61DFFF /* MXTimelineStore.m in Sources */ = {isa = PBXBuildFile; fileRef = FA65ECAC50784567A43FC971 /* MXTimelineStore.m */; };
 		7993CED2CD36EC6B08D10106 /* MXRealmAggregationsStoreTests.m in Sources */ = {isa = PBXBuildFile; fileRef = CA0FF4602FD209B597CCF0F7 /* MXRealmAggregationsStoreTests.m */; };
@@ -704,6 +705,7 @@
 		8D8FFC7D4C04DB1CEF0101A1 /* MXSQLiteSchemaTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42EF36BE90EFDF843CB17FCA /* MXSQLiteSchemaTests.swift */; };
 		2F477EC6A8D072F3C54F7CEB /* MXSQLiteDatabaseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF90CF4A70FE9A81FFB60C53 /* MXSQLiteDatabaseTests.swift */; };
 		12A5A30D34516E37E42AA66E /* MXSQLiteStoreFacadeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BAB1943DD1A8A0EC5C82821 /* MXSQLiteStoreFacadeTests.swift */; };
+		AD15FFA9D44D59143A298699 /* MXSQLitePushEventTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BF5953A986C5EF258F71E39 /* MXSQLitePushEventTests.swift */; };
 		8DF05A0A4044ED2BDE87018A /* MXSQLiteEventsEnumerator.h in Headers */ = {isa = PBXBuildFile; fileRef = 07C151CB7F9018EC1A55CC4B /* MXSQLiteEventsEnumerator.h */; };
 		8EC511042568216B00EC4E5B /* MXTaggedEventInfo.h in Headers */ = {isa = PBXBuildFile; fileRef = 8EC511022568216B00EC4E5B /* MXTaggedEventInfo.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		8EC511052568216B00EC4E5B /* MXTaggedEventInfo.h in Headers */ = {isa = PBXBuildFile; fileRef = 8EC511022568216B00EC4E5B /* MXTaggedEventInfo.h */; settings = {ATTRIBUTES = (Public, ); }; };
@@ -2627,6 +2629,7 @@
 		42EF36BE90EFDF843CB17FCA /* MXSQLiteSchemaTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MXSQLiteSchemaTests.swift; sourceTree = "<group>"; };
 		EF90CF4A70FE9A81FFB60C53 /* MXSQLiteDatabaseTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MXSQLiteDatabaseTests.swift; sourceTree = "<group>"; };
 		7BAB1943DD1A8A0EC5C82821 /* MXSQLiteStoreFacadeTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MXSQLiteStoreFacadeTests.swift; sourceTree = "<group>"; };
+		3BF5953A986C5EF258F71E39 /* MXSQLitePushEventTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MXSQLitePushEventTests.swift; sourceTree = "<group>"; };
 		44A4C2CC0AE283B5E53ADA94 /* MXSQLiteStore.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = MXSQLiteStore.h; sourceTree = "<group>"; };
 		4527F9C7FE5C19C7EFE11513 /* MXHTTPOperation_Private.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = MXHTTPOperation_Private.h; sourceTree = "<group>"; };
 		4A206DDAF0DE9D19A25F95B6 /* MXSQLiteStateStore.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = MXSQLiteStateStore.h; sourceTree = "<group>"; };
@@ -4612,6 +4615,7 @@
 				42EF36BE90EFDF843CB17FCA /* MXSQLiteSchemaTests.swift */,
 				EF90CF4A70FE9A81FFB60C53 /* MXSQLiteDatabaseTests.swift */,
 				7BAB1943DD1A8A0EC5C82821 /* MXSQLiteStoreFacadeTests.swift */,
+				3BF5953A986C5EF258F71E39 /* MXSQLitePushEventTests.swift */,
 				767140F7AA12B1D02014804F /* MXSQLiteTestSupport.swift */,
 			);
 			name = SQLiteStore;
@@ -7635,6 +7639,7 @@
 				8D8FFC7D4C04DB1CEF0101A1 /* MXSQLiteSchemaTests.swift in Sources */,
 				2F477EC6A8D072F3C54F7CEB /* MXSQLiteDatabaseTests.swift in Sources */,
 				12A5A30D34516E37E42AA66E /* MXSQLiteStoreFacadeTests.swift in Sources */,
+				AD15FFA9D44D59143A298699 /* MXSQLitePushEventTests.swift in Sources */,
 				BD475AA7D47417D355CE18F5 /* MXSQLiteTestSupport.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -8299,6 +8304,7 @@
 				7410DBB2666149206DD7B946 /* MXSQLiteSchemaTests.swift in Sources */,
 				0F334BAD07402817EA7285D6 /* MXSQLiteDatabaseTests.swift in Sources */,
 				0350D30CC603B5179880C4E0 /* MXSQLiteStoreFacadeTests.swift in Sources */,
+				78489D2118E5958FD979404E /* MXSQLitePushEventTests.swift in Sources */,
 				690CD308E78CCB56ABCB5825 /* MXSQLiteTestSupport.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

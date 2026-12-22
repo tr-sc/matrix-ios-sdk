@@ -402,6 +402,19 @@ public enum MXBackgroundSyncServiceError: Error {
             updateBackgroundServiceStoresIfNeeded()
         }
         
+        // Событие уже могло попасть в базу до получения ключа. Обновляем его до выдачи результата NSE.
+        let pushStore = keyBackupDeadline == nil ? nil : store as? MXSQLiteStore
+        func completeDecryption(_ event: MXEvent) {
+            self.processingQueue.async {
+                if event.clear != nil {
+                    _ = pushStore?.savePushDecryption(event, inRoom: roomId)
+                }
+                Queues.dispatchQueue.async {
+                    completion(.success(event))
+                }
+            }
+        }
+
         /// Inline function to handle decryption failure
         func handleDecryptionFailure(forEvent event: MXEvent, withError error: Error?) {
             if allowSync {
@@ -416,9 +429,7 @@ public enum MXBackgroundSyncServiceError: Error {
                             self.keyBackupMisses.insert(missKey)
                         }
                     }
-                    Queues.dispatchQueue.async {
-                        completion(.success(event))
-                    }
+                    completeDecryption(event)
                 }
             } else {
                 MXLog.debug("[MXBackgroundSyncService] fetchEvent: Do not sync anymore.")
@@ -444,9 +455,7 @@ public enum MXBackgroundSyncServiceError: Error {
             if event.clear != nil {
                 //  already decrypted
                 MXLog.debug("[MXBackgroundSyncService] fetchEvent: Event already decrypted.")
-                Queues.dispatchQueue.async {
-                    completion(.success(event))
-                }
+                completeDecryption(event)
                 return
             }
             
@@ -457,9 +466,7 @@ public enum MXBackgroundSyncServiceError: Error {
                 
                 do {
                     try crypto.decryptEvent(event)
-                    Queues.dispatchQueue.async {
-                        completion(.success(event))
-                    }
+                    completeDecryption(event)
                 } catch let error {
                     MXLog.debug("[MXBackgroundSyncService] fetchEvent: Decryption failed even crypto claimed it has the keys.")
                     handleDecryptionFailure(forEvent: event, withError: error)
