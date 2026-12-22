@@ -6,6 +6,7 @@
 #import "MXSQLiteStore.h"
 
 @class MXCredentials;
+@class MXFileStore;
 @class MXSQLiteLegacyImportResult;
 
 NS_ASSUME_NONNULL_BEGIN
@@ -54,9 +55,15 @@ typedef NS_ERROR_ENUM(MXSQLiteDeactivationErrorDomain, MXSQLiteDeactivationError
                            error:(NSError **)error
     NS_SWIFT_NAME(deactivate(for:rootDirectory:keyProvider:legacyFileStoreURL:));
 
-/// Последнее открытие базы или перенос из MXFileStore закончились ошибкой.
+/// Временный файловый стор после нехватки памяти. Новые исходящие нужно забрать при следующем открытии.
++ (MXFileStore *)temporaryFileStoreForCredentials:(MXCredentials *)credentials;
++ (BOOL)hasTemporaryFileStoreForUserId:(NSString *)userId;
+
+/// Последнее открытие базы или перенос из MXFileStore закончились постоянной ошибкой.
 + (BOOL)hasOpenFailureForUserId:(NSString *)userId;
-/// Сбросить обе отметки при выходе из аккаунта или явной повторной попытке.
+/// При выходе удаляет и временные данные, даже если сессия не открылась.
++ (void)clearAfterLogoutForCredentials:(MXCredentials *)credentials NS_SWIFT_NAME(clearAfterLogout(for:));
+/// Сбросить ошибки перед явной повторной попыткой. Временные записи ещё нужно перенести.
 + (void)clearOpenFailureForUserId:(NSString *)userId;
 
 @end

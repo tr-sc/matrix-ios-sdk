@@ -41,6 +41,11 @@ NS_ASSUME_NONNULL_BEGIN
 + (MXSQLiteLegacyImportResult *)importFromFileStoreAtURL:(NSURL *)fileStoreURL intoStore:(MXSQLiteStore *)store
     NS_SWIFT_NAME(importFromFileStore(at:into:));
 
+/// После временного открытия MXFileStore старая отметка миграции не покрывает новые исходящие и черновики.
++ (MXSQLiteLegacyImportResult *)importFromFileStoreAtURL:(NSURL *)fileStoreURL
+                                              intoStore:(MXSQLiteStore *)store
+                                        temporaryWrites:(BOOL)temporaryWrites;
+
 /// Выгрузить закоммиченные черновики и исходящие в MXFileStore. Успех означает, что файлы и каталоги синхронизированы.
 + (BOOL)exportLocalOnlyDataFromStore:(MXSQLiteStore *)store
                      toFileStoreAtURL:(NSURL *)fileStoreURL

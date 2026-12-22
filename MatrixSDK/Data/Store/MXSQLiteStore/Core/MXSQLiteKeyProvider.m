@@ -61,7 +61,7 @@ NSString *const MXSQLiteKeychainService = @"org.matrix.sdk.sqlite-store";
 static NSError *MXSQLiteKeyError(OSStatus status, NSString *what)
 {
     return [NSError errorWithDomain:MXSQLiteErrorDomain
-                               code:MXSQLiteErrorKeyUnavailable
+                               code:status == errSecItemNotFound ? MXSQLiteErrorKeyMissing : MXSQLiteErrorKeyUnavailable
                            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"%@: OSStatus %d", what, (int)status]}];
 }
 
@@ -114,7 +114,7 @@ static NSError *MXSQLiteKeyError(OSStatus status, NSString *what)
             return material;
         }
         // Запись битая (другая длина): ключ к базе всё равно не подойдёт, заменяем.
-        [self removeKeyMaterialForIdentifier:identifier];
+        if (create) [self removeKeyMaterialForIdentifier:identifier];
     }
     else if (status != errSecItemNotFound)
     {

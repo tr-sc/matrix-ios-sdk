@@ -47,7 +47,7 @@ DEPENDENCIES:
   - MatrixSDKCrypto (= 0.17.0)
   - OHHTTPStubs (~> 9.1.0)
   - Realm (= 10.27.0)
-  - SQLCipher (~> 4.5)
+  - SQLCipher (~> 4.10.0)
   - SwiftyBeaver (= 1.9.5)
 
 SPEC REPOS:
@@ -71,6 +71,6 @@ SPEC CHECKSUMS:
   SQLCipher: eb79c64049cb002b4e9fcb30edb7979bf4706dfc
   SwiftyBeaver: 84069991dd5dca07d7069100985badaca7f0ce82
 
-PODFILE CHECKSUM: 8d3749e2039b65d2f9fab726bd772bef92e8acf8
+PODFILE CHECKSUM: c5560057c085765c81cc36042e3c9e1f3418867b
 
 COCOAPODS: 1.16.2

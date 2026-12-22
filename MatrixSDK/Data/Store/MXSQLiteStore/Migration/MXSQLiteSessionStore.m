@@ -8,6 +8,7 @@
 #import "MXCredentials.h"
 #import "MXLog.h"
 #import "MXSQLiteLegacyImport.h"
+#import "MXFileStore.h"
 #import "MXSQLiteDatabase.h"
 #import "MXSlidingSync.h"
 #import "MatrixSDKSwiftHeader.h"
@@ -36,6 +37,28 @@ static NSError *MXSQLiteDeactivationFailure(MXSQLiteDeactivationError code, NSSt
     return [kOpenFailureKeyPrefix stringByAppendingString:[MXSQLiteStore keyIdentifierForUserId:userId]];
 }
 
++ (NSString *)temporaryFileStoreKeyForUserId:(NSString *)userId
+{
+    return [@"MXSQLiteSessionStore.temporary." stringByAppendingString:[MXSQLiteStore keyIdentifierForUserId:userId]];
+}
+
++ (BOOL)hasTemporaryFileStoreForUserId:(NSString *)userId
+{
+    return userId.length && [NSUserDefaults.standardUserDefaults boolForKey:[self temporaryFileStoreKeyForUserId:userId]];
+}
+
++ (MXFileStore *)temporaryFileStoreForCredentials:(MXCredentials *)credentials
+{
+    // Позиция SQLite не описывает содержимое файлового стора. Собственная позиция базы сохранена в meta.
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (![self hasTemporaryFileStoreForUserId:credentials.userId])
+    {
+        [defaults removeObjectForKey:MXSlidingSyncPersistenceKey(credentials)];
+        [defaults setBool:YES forKey:[self temporaryFileStoreKeyForUserId:credentials.userId]];
+    }
+    return [[MXFileStore alloc] initWithCredentials:credentials];
+}
+
 + (BOOL)hasOpenFailureForUserId:(NSString *)userId
 {
     return userId.length && ([NSUserDefaults.standardUserDefaults boolForKey:[self openFailureKeyForUserId:userId]]
@@ -47,6 +70,32 @@ static NSError *MXSQLiteDeactivationFailure(MXSQLiteDeactivationError code, NSSt
     if (!userId.length) return;
     [self clearDatabaseOpenFailureForUserId:userId];
     [NSUserDefaults.standardUserDefaults removeObjectForKey:[self legacyImportFailureKeyForUserId:userId]];
+}
+
++ (void)finishFileStoreMigrationForUserId:(NSString *)userId
+{
+    if (!userId.length) return;
+    [self clearOpenFailureForUserId:userId];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:[self temporaryFileStoreKeyForUserId:userId]];
+}
+
++ (void)clearAfterLogoutForCredentials:(MXCredentials *)credentials
+{
+    NSString *userId = credentials.userId;
+    if (!userId.length) return;
+    if ([self hasTemporaryFileStoreForUserId:userId])
+    {
+        NSURL *url = [MXSQLiteLegacyImport fileStoreURLForUserId:userId];
+        NSError *error;
+        if (![NSFileManager.defaultManager removeItemAtURL:url error:&error]
+            && !([error.domain isEqualToString:NSCocoaErrorDomain] && error.code == NSFileNoSuchFileError))
+        {
+            MXLogWarning(@"[MXSQLiteSessionStore] temporary store cleanup failed (%ld)", (long)error.code);
+        }
+        [MXCoreDataRoomSummaryStore removeClosedStoreForUserId:credentials.userId];
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:MXSlidingSyncPersistenceKey(credentials)];
+    }
+    [self finishFileStoreMigrationForUserId:userId];
 }
 
 + (void)clearDatabaseOpenFailureForUserId:(NSString *)userId
@@ -117,8 +166,11 @@ static NSError *MXSQLiteDeactivationFailure(MXSQLiteDeactivationError code, NSSt
     }
     [store close];
 
-    // Эта позиция относится к SQLite. Сбрасываем её до удаления базы.
+    // Эта позиция относится к SQLite. Сбрасываем её, сводки CoreData и флаг сбоя до удаления каталога базы:
+    // при падении до удаления `hasDatabase` останется YES, и следующий запуск безопасно повторит очистку.
     [NSUserDefaults.standardUserDefaults removeObjectForKey:MXSlidingSyncPersistenceKey(credentials)];
+    [MXCoreDataRoomSummaryStore removeClosedStoreForUserId:credentials.userId];
+    [self clearDatabaseOpenFailureForUserId:userId];
     MXLogDebug(@"[MXSQLiteSessionStore] deactivate: back to MXFileStore with a clean sync");
     if (![manager removeItemAtURL:databaseDirectory error:&error])
     {
@@ -126,9 +178,6 @@ static NSError *MXSQLiteDeactivationFailure(MXSQLiteDeactivationError code, NSSt
         return NO;
     }
     [keyProvider removeKeyMaterialForIdentifier:[MXSQLiteStore keyIdentifierForUserId:userId]];
-    // Удаляем сводки CoreData перед начальным синком MXFileStore.
-    [[[MXCoreDataRoomSummaryStore alloc] initWithCredentials:credentials] removeAllSummaries];
-    [self clearDatabaseOpenFailureForUserId:userId];
     return YES;
 }
 
@@ -142,6 +191,7 @@ static NSError *MXSQLiteDeactivationFailure(MXSQLiteDeactivationError code, NSSt
         NSURL *legacy = self.legacyFileStoreURL ?: [MXSQLiteLegacyImport fileStoreURLForUserId:userId];
         if (![NSFileManager.defaultManager fileExistsAtPath:legacy.path])
         {
+            [MXSQLiteSessionStore finishFileStoreMigrationForUserId:userId];
             if (onComplete)
             {
                 onComplete();
@@ -151,10 +201,13 @@ static NSError *MXSQLiteDeactivationFailure(MXSQLiteDeactivationError code, NSSt
         // Перенос читает архивы комнат: вне main. Сессия ждёт его — монтирование должно увидеть перенесённое.
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
-            MXSQLiteLegacyImportResult *result = [MXSQLiteLegacyImport importFromFileStoreAtURL:legacy intoStore:self];
+            BOOL temporary = [MXSQLiteSessionStore hasTemporaryFileStoreForUserId:userId];
+            MXSQLiteLegacyImportResult *result = [MXSQLiteLegacyImport importFromFileStoreAtURL:legacy
+                                                                                      intoStore:self
+                                                                                temporaryWrites:temporary];
             if (result.succeeded)
             {
-                [self removeLegacyFileStoreAtURL:legacy];
+                [self removeLegacyFileStoreAtURL:legacy credentials:credentials];
             }
             else
             {
@@ -179,7 +232,7 @@ static NSError *MXSQLiteDeactivationFailure(MXSQLiteDeactivationError code, NSSt
                     }
                     return;
                 }
-                [MXSQLiteSessionStore clearOpenFailureForUserId:userId];
+                [MXSQLiteSessionStore finishFileStoreMigrationForUserId:userId];
                 if (onComplete)
                 {
                     onComplete();
@@ -187,7 +240,10 @@ static NSError *MXSQLiteDeactivationFailure(MXSQLiteDeactivationError code, NSSt
             });
         });
     } failure:^(NSError *error) {
-        [MXSQLiteSessionStore noteOpenFailureForUserId:userId];
+        if (![error.domain isEqualToString:MXSQLiteErrorDomain] || error.code != MXSQLiteErrorTransient)
+        {
+            [MXSQLiteSessionStore noteOpenFailureForUserId:userId];
+        }
         if (failure)
         {
             failure(error);
@@ -197,15 +253,15 @@ static NSError *MXSQLiteDeactivationFailure(MXSQLiteDeactivationError code, NSSt
 
 /// Отметка «перенесено» уже на диске (импорт пишет её в одной транзакции с данными), поэтому папку можно удалять:
 /// если процесс умрёт до удаления, следующее открытие перенос пропустит и удалит папку.
-- (void)removeLegacyFileStoreAtURL:(NSURL *)url
+- (void)removeLegacyFileStoreAtURL:(NSURL *)url credentials:(MXCredentials *)credentials
 {
     NSError *error;
     if (![NSFileManager.defaultManager removeItemAtURL:url error:&error])
     {
         MXLogWarning(@"[MXSQLiteSessionStore] MXFileStore folder not removed: %@", error.localizedDescription);
     }
-    // Сводки старого стора (CoreData) — тот же объект, что у этой базы до iP5; после iP5 — пустая таблица.
-    [self.roomSummaryStore removeAllSummaries];
+    // После временного отката в SQLite уже есть сводки. Удаляем только старые сводки Core Data.
+    [MXCoreDataRoomSummaryStore removeClosedStoreForUserId:credentials.userId];
 }
 
 @end

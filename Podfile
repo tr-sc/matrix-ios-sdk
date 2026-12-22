@@ -16,7 +16,8 @@ abstract_target 'MatrixSDK' do
     pod 'Realm', '10.27.0'
     pod 'libbase58', '~> 0.1.4'
     pod 'MatrixSDKCrypto', '0.17.0', :inhibit_warnings => true
-    pod 'SQLCipher', '~> 4.5'
+    # Коды ошибок при чтении первой страницы проверены с SQLCipher 4.10.x.
+    pod 'SQLCipher', '~> 4.10.0'
     
     target 'MatrixSDK-iOS' do
         platform :ios, '13.0'

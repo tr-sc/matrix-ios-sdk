@@ -184,9 +184,11 @@ static NSString *const kColumnDraft = @"draft";
 
 - (NSArray<MXEvent *> *)outgoingMessagesInRoom:(NSString *)roomId
 {
-    // local_id → @[created_ts, MXEvent].
+    // Снимок до чтения базы. Иначе удаление может завершиться между чтением строки
+    // и снятием накладки, и уже отправленное сообщение снова попадёт в очередь.
+    NSDictionary<NSString *, MXSQLiteOutgoingRow *> *pending = [self.rows snapshot];
     NSMutableDictionary<NSString *, NSArray *> *merged = [[self storedRowsInRoom:roomId] mutableCopy];
-    [[self.rows snapshot] enumerateKeysAndObjectsUsingBlock:^(NSString *localId, MXSQLiteOutgoingRow *row, BOOL *stop) {
+    [pending enumerateKeysAndObjectsUsingBlock:^(NSString *localId, MXSQLiteOutgoingRow *row, BOOL *stop) {
         if (![row.roomId isEqualToString:roomId])
         {
             return;

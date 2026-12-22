@@ -6,6 +6,7 @@
 #import "MXSQLiteStore.h"
 
 #import <CommonCrypto/CommonDigest.h>
+#import <SQLCipher/sqlite3.h>
 #import <objc/runtime.h>
 #import <os/lock.h>
 
@@ -283,6 +284,10 @@ NSInteger const MXSQLiteExtensionBusyTimeoutMilliseconds = 1000;
             if (!database)
             {
                 MXLogErrorDetails(@"[MXSQLiteStore] open failed", @{@"error": error ?: NSNull.null});
+                if ([self.metricsDelegate respondsToSelector:@selector(store:didFailToOpenWithError:)])
+                {
+                    [self.metricsDelegate store:self didFailToOpenWithError:error];
+                }
                 if (failure)
                 {
                     failure(error);
@@ -334,9 +339,25 @@ NSInteger const MXSQLiteExtensionBusyTimeoutMilliseconds = 1000;
     return YES;
 }
 
-/// Открытие с самовосстановлением. Отказ без пересоздания — только когда под нами не SQLCipher: снести базу тут
-/// значит молча продолжить открытым текстом.
+/// При подтверждённом повреждении писатель может пересоздать базу. Ошибки среды сохраняют файлы и ключ.
 - (MXSQLiteDatabase *)openDatabaseForUserId:(NSString *)userId error:(NSError **)error
+{
+    NSError *openError;
+    MXSQLiteDatabase *database = [self openAndPrepareDatabaseForUserId:userId error:&openError];
+    if (!database && error)
+    {
+        // Отказ может возникнуть и после проверки ключа, во время чтения схемы.
+        if ([openError.domain isEqualToString:MXSQLiteErrorDomain]
+            && [openError.userInfo[MXSQLiteErrorResultCodeKey] intValue] == SQLITE_NOMEM)
+        {
+            openError = [NSError errorWithDomain:MXSQLiteErrorDomain code:MXSQLiteErrorTransient userInfo:openError.userInfo];
+        }
+        *error = openError;
+    }
+    return database;
+}
+
+- (MXSQLiteDatabase *)openAndPrepareDatabaseForUserId:(NSString *)userId error:(NSError **)error
 {
     NSURL *url = [MXSQLiteStore databaseURLForUserId:userId rootDirectory:self.rootDirectory];
     NSString *keyIdentifier = [MXSQLiteStore keyIdentifierForUserId:userId];
@@ -353,15 +374,31 @@ NSInteger const MXSQLiteExtensionBusyTimeoutMilliseconds = 1000;
         return nil;
     }
 
-    MXSQLiteKeyMaterial *material = [self.keyProvider keyMaterialForIdentifier:keyIdentifier create:!existingOnly error:error];
-    if (!material)
+    // Отсутствие ключа доказывает провайдер. SQLCipher может вернуть NOMEM как при чужом ключе,
+    // так и при реальной нехватке памяти, поэтому по одному этому коду удалять файл нельзя.
+    BOOL exists = [NSFileManager.defaultManager fileExistsAtPath:url.path];
+    NSError *openError;
+    MXSQLiteKeyMaterial *material = [self.keyProvider keyMaterialForIdentifier:keyIdentifier
+                                                                       create:!existingOnly && !exists
+                                                                        error:&openError];
+    MXSQLiteDatabase *database;
+    if (material)
     {
+        database = [MXSQLiteDatabase openAtURL:url key:material.key salt:material.salt readOnly:self.readOnly
+                                   readerCount:kMXSQLiteStoreReaderCount error:&openError];
+    }
+    else if (!existingOnly && exists && [openError.domain isEqualToString:MXSQLiteErrorDomain]
+             && openError.code == MXSQLiteErrorKeyMissing)
+    {
+        if (![MXSQLiteDatabase verifyCipherAvailability:error]) return nil;
+        openError = [NSError errorWithDomain:MXSQLiteErrorDomain code:MXSQLiteErrorKeyRejected
+                                    userInfo:@{NSLocalizedDescriptionKey: @"missing key for existing store"}];
+    }
+    else
+    {
+        if (error) *error = openError;
         return nil;
     }
-
-    NSError *openError;
-    MXSQLiteDatabase *database = [MXSQLiteDatabase openAtURL:url key:material.key salt:material.salt readOnly:self.readOnly
-                                                 readerCount:kMXSQLiteStoreReaderCount error:&openError];
     if (!database && !existingOnly && [self isRecoverableOpenError:openError])
     {
         NSString *reason = openError.code == MXSQLiteErrorKeyRejected ? @"key_rejected" : @"corrupt";
@@ -418,7 +455,7 @@ NSInteger const MXSQLiteExtensionBusyTimeoutMilliseconds = 1000;
         return YES;
     }
     int resultCode = [error.userInfo[MXSQLiteErrorResultCodeKey] intValue];
-    return error.code == MXSQLiteErrorOpenFailed && (resultCode == 11 /* SQLITE_CORRUPT */ || resultCode == 26 /* SQLITE_NOTADB */);
+    return error.code == MXSQLiteErrorOpenFailed && (resultCode == SQLITE_CORRUPT || resultCode == SQLITE_NOTADB);
 }
 
 - (BOOL)prepareSchemaOfDatabase:(MXSQLiteDatabase *)database error:(NSError **)error
@@ -426,9 +463,15 @@ NSInteger const MXSQLiteExtensionBusyTimeoutMilliseconds = 1000;
     if (database.readOnly || self.extensionMode)
     {
         // NSE схему не трогает: чужая версия — работаем как без стора.
+        __block NSError *readError;
         int64_t version = [[database read:^id(MXSQLiteConnection *connection) {
-            return @([connection int64ForQuery:@"PRAGMA user_version;" defaultValue:0 error:nil]);
+            return @([connection int64ForQuery:@"PRAGMA user_version;" defaultValue:0 error:&readError]);
         }] longLongValue];
+        if (readError)
+        {
+            if (error) *error = readError;
+            return NO;
+        }
         if (version != MXSQLiteSchema.currentVersion)
         {
             if (error)

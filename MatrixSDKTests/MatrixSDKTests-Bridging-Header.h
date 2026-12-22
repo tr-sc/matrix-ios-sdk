@@ -17,6 +17,7 @@
 #ifndef MatrixSDKTests_Bridging_Header_h
 #define MatrixSDKTests_Bridging_Header_h
 
+#import "../MatrixSDK/Data/Store/MXSQLiteStore/Core/MXSQLiteDatabase+Testing.h"
 #import "MatrixSDKTestsData.h"
 #import "MatrixSDKTestsE2EData.h"
 #import "MXBackgroundTask.h"

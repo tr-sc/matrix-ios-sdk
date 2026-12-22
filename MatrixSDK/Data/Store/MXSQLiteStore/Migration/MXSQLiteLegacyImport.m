@@ -64,6 +64,13 @@ static NSNumber *MXSQLiteReadLegacyImportMarker(MXSQLiteConnection *connection, 
 
 + (MXSQLiteLegacyImportResult *)importFromFileStoreAtURL:(NSURL *)fileStoreURL intoStore:(MXSQLiteStore *)store
 {
+    return [self importFromFileStoreAtURL:fileStoreURL intoStore:store temporaryWrites:NO];
+}
+
++ (MXSQLiteLegacyImportResult *)importFromFileStoreAtURL:(NSURL *)fileStoreURL
+                                              intoStore:(MXSQLiteStore *)store
+                                        temporaryWrites:(BOOL)temporaryWrites
+{
     MXSQLiteLegacyImportResult *result = [MXSQLiteLegacyImportResult new];
     MXSQLiteDatabase *database = store.database;
     if (!database || store.readOnly || store.extensionMode)
@@ -88,7 +95,7 @@ static NSNumber *MXSQLiteReadLegacyImportMarker(MXSQLiteConnection *connection, 
         result.error = MXSQLiteLegacyImportMakeError(@"MXFileStore needs recovery before migration", nil);
         return result;
     }
-    if (marker.boolValue)
+    if (marker.boolValue && !temporaryWrites)
     {
         result.skipped = YES;
         result.succeeded = YES;
@@ -162,7 +169,7 @@ static NSNumber *MXSQLiteReadLegacyImportMarker(MXSQLiteConnection *connection, 
     if (![database writeDurablySync:^BOOL(MXSQLiteConnection *connection, NSError **error) {
         NSNumber *currentMarker = MXSQLiteReadLegacyImportMarker(connection, error);
         if (!currentMarker) return NO;
-        if (currentMarker.boolValue)
+        if (currentMarker.boolValue && !temporaryWrites)
         {
             result.skipped = YES;
             return YES;

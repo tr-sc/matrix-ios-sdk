@@ -2908,30 +2908,27 @@ NSInteger const kMXRoomInvalidInviteSenderErrorCode = 9002;
 - (void)refreshOutgoingMessages
 {
     // Update the stored outgoing messages, by removing the sent messages and tagging as failed the others.
-    NSArray<MXEvent*>* outgoingMessages = self.outgoingMessages;
-    
+    // MXFileStore возвращает изменяемый массив, SQLite — снимок. Удаляем по идентификатору, обходя копию.
+    NSArray<MXEvent *> *outgoingMessages = [self.outgoingMessages copy];
     if (outgoingMessages.count && [mxSession.store respondsToSelector:@selector(commit)])
     {
-        for (NSInteger index = 0; index < outgoingMessages.count;)
+        for (MXEvent *outgoingMessage in outgoingMessages)
         {
-            MXEvent *outgoingMessage = [outgoingMessages objectAtIndex:index];
-            
-            // Remove successfully sent messages
-            if (outgoingMessage.isLocalEvent == NO)
+            if (!outgoingMessage.isLocalEvent)
             {
                 [mxSession.store removeOutgoingMessageFromRoom:_roomId outgoingMessage:outgoingMessage.eventId];
                 continue;
             }
-            else
+
+            BOOL needsUpdate = outgoingMessage.sentState != MXEventSentStateFailed
+                || outgoingMessage.originServerTs != kMXUndefinedTimestamp;
+            outgoingMessage.sentState = MXEventSentStateFailed;
+            outgoingMessage.originServerTs = kMXUndefinedTimestamp;
+            if (needsUpdate && [mxSession.store conformsToProtocol:@protocol(MXTimelineStore)])
             {
-                // Here the message sending has failed
-                outgoingMessage.sentState = MXEventSentStateFailed;
-                
-                // Erase the timestamp
-                outgoingMessage.originServerTs = kMXUndefinedTimestamp;
+                // У хранилища ленты изменение снимка само по себе не обновляет строку.
+                [mxSession.store storeOutgoingMessageForRoom:_roomId outgoingMessage:outgoingMessage];
             }
-            
-            index++;
         }
 
         //  save summary to update sentStatus
