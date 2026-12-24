@@ -693,6 +693,7 @@
 		78489D2118E5958FD979404E /* MXSQLitePushEventTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BF5953A986C5EF258F71E39 /* MXSQLitePushEventTests.swift */; };
 		74761A9C7EC29CF63F185917 /* MXSQLiteStateStore.m in Sources */ = {isa = PBXBuildFile; fileRef = 36668E56E4B9EB1BF3B93DCE /* MXSQLiteStateStore.m */; };
 		750F366C7E3D4A627C61DFFF /* MXTimelineStore.m in Sources */ = {isa = PBXBuildFile; fileRef = FA65ECAC50784567A43FC971 /* MXTimelineStore.m */; };
+		7386D38C419E947A5A1AF214 /* MXGoneRoomsManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3FA33A44A5D877CF8BD0A283 /* MXGoneRoomsManager.swift */; };
 		7993CED2CD36EC6B08D10106 /* MXRealmAggregationsStoreTests.m in Sources */ = {isa = PBXBuildFile; fileRef = CA0FF4602FD209B597CCF0F7 /* MXRealmAggregationsStoreTests.m */; };
 		7CDA7E321D21F953EDA36C72 /* MXSQLiteOutgoingStore.h in Headers */ = {isa = PBXBuildFile; fileRef = E907F2AD4EC23A8C7EF2EF32 /* MXSQLiteOutgoingStore.h */; };
 		7DB1BAFAB22E6E06E56B88F8 /* MXSQLiteCoding.m in Sources */ = {isa = PBXBuildFile; fileRef = 175A5AD61AC70FC841141368 /* MXSQLiteCoding.m */; };
@@ -1423,6 +1424,7 @@
 		BD92434EE89C369E980A4918 /* MXEvent+TrscOrder.m in Sources */ = {isa = PBXBuildFile; fileRef = BBA177994A1427136370247C /* MXEvent+TrscOrder.m */; };
 		BDADBC8E0E46AEA1D4BCE725 /* MXSQLiteLegacyImport.h in Headers */ = {isa = PBXBuildFile; fileRef = 79790E0BB3675900693670D8 /* MXSQLiteLegacyImport.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		C10B4B50DCE09729D3735899 /* MXSQLiteHoleSet.h in Headers */ = {isa = PBXBuildFile; fileRef = 396DC6E3DF6F2D5666CA3F13 /* MXSQLiteHoleSet.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		C08C081400B7AF1D6501BB17 /* MXGoneRoomsManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3FA33A44A5D877CF8BD0A283 /* MXGoneRoomsManager.swift */; };
 		C60165381E3AA57900B92CFA /* MXSDKOptions.h in Headers */ = {isa = PBXBuildFile; fileRef = F0C34CB91C18C80000C36F09 /* MXSDKOptions.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		C602B58C1F2268F700B67D87 /* MXRoom.swift in Sources */ = {isa = PBXBuildFile; fileRef = C602B58B1F2268F700B67D87 /* MXRoom.swift */; };
 		C602B58E1F22A8D700B67D87 /* MXImage.swift in Sources */ = {isa = PBXBuildFile; fileRef = C602B58D1F22A8D700B67D87 /* MXImage.swift */; };
@@ -2624,6 +2626,7 @@
 		3C011E57112AA66550340BD4 /* MXSQLiteCoding.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = MXSQLiteCoding.h; sourceTree = "<group>"; };
 		3DA9DDB676EB89243389349B /* MXSQLiteStoreComponents.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = MXSQLiteStoreComponents.h; sourceTree = "<group>"; };
 		40AB49D1746304ED25B713F1 /* MXSQLiteSessionStore.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = MXSQLiteSessionStore.h; sourceTree = "<group>"; };
+		3FA33A44A5D877CF8BD0A283 /* MXGoneRoomsManager.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MXGoneRoomsManager.swift; sourceTree = "<group>"; };
 		415A2B7BEAF8D5462A575DAF /* Pods-MatrixSDK-MatrixSDK-iOS.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-MatrixSDK-MatrixSDK-iOS.release.xcconfig"; path = "Target Support Files/Pods-MatrixSDK-MatrixSDK-iOS/Pods-MatrixSDK-MatrixSDK-iOS.release.xcconfig"; sourceTree = "<group>"; };
 		42D59F596BB5951300783DC1 /* MXSQLiteStore.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = MXSQLiteStore.m; sourceTree = "<group>"; };
 		42EF36BE90EFDF843CB17FCA /* MXSQLiteSchemaTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MXSQLiteSchemaTests.swift; sourceTree = "<group>"; };
@@ -3440,6 +3443,7 @@
 				3220094419EFBF30008DE41D /* MXSessionEventListener.m */,
 				329FB17D1A0B665800A5E88E /* MXUser.h */,
 				329FB17E1A0B665800A5E88E /* MXUser.m */,
+				3FA33A44A5D877CF8BD0A283 /* MXGoneRoomsManager.swift */,
 			);
 			path = Data;
 			sourceTree = "<group>";
@@ -7482,6 +7486,7 @@
 				750F366C7E3D4A627C61DFFF /* MXTimelineStore.m in Sources */,
 				05582CED1C355093A19E12BA /* MXTrscStoreMetrics.m in Sources */,
 				739A48B6729CB4286D3B4C2C /* MXEvent+TrscOrder.m in Sources */,
+				C08C081400B7AF1D6501BB17 /* MXGoneRoomsManager.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -8147,6 +8152,7 @@
 				34DB699CB7FC238CF9BF5B46 /* MXTimelineStore.m in Sources */,
 				DCCCB82FC63EEC174436F504 /* MXTrscStoreMetrics.m in Sources */,
 				BD92434EE89C369E980A4918 /* MXEvent+TrscOrder.m in Sources */,
+				7386D38C419E947A5A1AF214 /* MXGoneRoomsManager.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
