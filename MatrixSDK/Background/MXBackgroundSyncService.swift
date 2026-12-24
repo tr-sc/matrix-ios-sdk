@@ -27,6 +27,14 @@ public enum MXBackgroundSyncServiceError: Error {
 /// Sync results are written to a MXSyncResponseFileStore.
 @objcMembers public class MXBackgroundSyncService: NSObject {
     
+    /// Только этапы одного запроса. Обработчик может вызываться на разных очередях при повторах.
+    public enum DeliveryStep {
+        case cached, synced, fetched
+        case stored, skipped
+        case waitingForKey
+        case clearReady, clearStored, clearSkipped
+    }
+
     private enum Queues {
         static let dispatchQueue: DispatchQueue = .main
     }
@@ -168,6 +176,16 @@ public enum MXBackgroundSyncServiceError: Error {
                       inRoom roomId: String,
                       allowSync: Bool = true,
                       completion: @escaping (MXResponse<MXEvent>) -> Void) {
+        event(withEventId: eventId, inRoom: roomId, allowSync: allowSync, trace: nil, completion: completion)
+    }
+
+    @nonobjc public func event(
+        withEventId eventId: String,
+        inRoom roomId: String,
+        allowSync: Bool = true,
+        trace: ((DeliveryStep) -> Void)?,
+        completion: @escaping (MXResponse<MXEvent>) -> Void
+    ) {
         // Process one request at a time
         let stopwatch = MXStopwatch()
         // Counted from the call, not from the start of processing: a push queued behind another one
@@ -176,7 +194,7 @@ public enum MXBackgroundSyncServiceError: Error {
         asyncTaskQueue.async { (taskCompleted) in
             MXLog.debug("[MXBackgroundSyncService] event: Start processing \(eventId) after waiting for \(stopwatch.readable())")
             
-            self._event(withEventId: eventId, inRoom: roomId, allowSync: allowSync, keyBackupDeadline: keyBackupDeadline) { response in
+            self._event(withEventId: eventId, inRoom: roomId, allowSync: allowSync, keyBackupDeadline: keyBackupDeadline, trace: trace) { response in
                 completion(response)
                 taskCompleted()
             }
@@ -394,6 +412,7 @@ public enum MXBackgroundSyncServiceError: Error {
                         inRoom roomId: String,
                         allowSync: Bool,
                         keyBackupDeadline: Date? = nil,
+                        trace: ((DeliveryStep) -> Void)? = nil,
                         completion: @escaping (MXResponse<MXEvent>) -> Void) {
         MXLog.debug("[MXBackgroundSyncService] fetchEvent: \(eventId). allowSync: \(allowSync)")
         
@@ -405,9 +424,13 @@ public enum MXBackgroundSyncServiceError: Error {
         // Событие уже могло попасть в базу до получения ключа. Обновляем его до выдачи результата NSE.
         let pushStore = keyBackupDeadline == nil ? nil : store as? MXSQLiteStore
         func completeDecryption(_ event: MXEvent) {
+            if event.clear != nil {
+                trace?(.clearReady)
+            }
             self.processingQueue.async {
-                if event.clear != nil {
-                    _ = pushStore?.savePushDecryption(event, inRoom: roomId)
+                if event.clear != nil, let pushStore {
+                    let updated = pushStore.savePushDecryption(event, inRoom: roomId)
+                    trace?(updated ? .clearStored : .clearSkipped)
                 }
                 Queues.dispatchQueue.async {
                     completion(.success(event))
@@ -417,9 +440,10 @@ public enum MXBackgroundSyncServiceError: Error {
 
         /// Inline function to handle decryption failure
         func handleDecryptionFailure(forEvent event: MXEvent, withError error: Error?) {
+            trace?(.waitingForKey)
             if allowSync {
                 MXLog.debug("[MXBackgroundSyncService] fetchEvent: Launch a background sync.")
-                self.launchBackgroundSync(forEventId: eventId, roomId: roomId, keyBackupDeadline: keyBackupDeadline, completion: completion)
+                self.launchBackgroundSync(forEventId: eventId, roomId: roomId, keyBackupDeadline: keyBackupDeadline, trace: trace, completion: completion)
             } else if let keyBackupDeadline = keyBackupDeadline {
                 MXLog.debug("[MXBackgroundSyncService] fetchEvent: Do not sync anymore. Look up the key in the key backup.")
                 self.decryptUsingKeyBackup(event, attempt: 0, deadline: keyBackupDeadline) { decrypted in
@@ -480,6 +504,7 @@ public enum MXBackgroundSyncServiceError: Error {
         
         //  check if we've fetched the event before
         if let cachedEvent = self.cachedEvents[eventId] {
+            trace?(.cached)
             //  use cached event
             handleEncryption(forEvent: cachedEvent)
         } else {
@@ -491,6 +516,7 @@ public enum MXBackgroundSyncServiceError: Error {
                 //?? store.event(withEventId: eventId, inRoom: roomId)
             
             if let event = event {
+                trace?(.synced)
                 MXLog.debug("[MXBackgroundSyncService] fetchEvent: We have the event in stores.")
                 //  cache this event
                 self.cachedEvents[eventId] = event
@@ -499,7 +525,7 @@ public enum MXBackgroundSyncServiceError: Error {
                 handleEncryption(forEvent: event)
             } else if allowSync {
                 MXLog.debug("[MXBackgroundSyncService] fetchEvent: We don't have the event in stores. Launch a background sync to fetch it.")
-                self.launchBackgroundSync(forEventId: eventId, roomId: roomId, keyBackupDeadline: keyBackupDeadline, completion: completion)
+                self.launchBackgroundSync(forEventId: eventId, roomId: roomId, keyBackupDeadline: keyBackupDeadline, trace: trace, completion: completion)
             } else {
                 // Final fallback, try with /event API
                 MXLog.debug("[MXBackgroundSyncService] fetchEvent: We still don't have the event in stores. Try with /event API")
@@ -513,6 +539,7 @@ public enum MXBackgroundSyncServiceError: Error {
                     
                     switch response {
                         case .success(let event):
+                            trace?(.fetched)
                             MXLog.debug("[MXBackgroundSyncService] fetchEvent: We got the event from /event API")
                             
                             //  the room is in the path, decryption and the notification need it on the event
@@ -524,7 +551,8 @@ public enum MXBackgroundSyncServiceError: Error {
                             self.cachedEvents[eventId] = event
 
                             // TRSC dP11: /event отдаёт `trsc.count` — событие встаёт в ленту базы до синка.
-                            self.storePushEvent(event, inRoom: roomId)
+                            let stored = self.storePushEvent(event, inRoom: roomId)
+                            trace?(stored ? .stored : .skipped)
 
                             //  handle encryption for this event
                             handleEncryption(forEvent: event)
@@ -609,6 +637,7 @@ public enum MXBackgroundSyncServiceError: Error {
     private func launchBackgroundSync(forEventId eventId: String,
                                       roomId: String,
                                       keyBackupDeadline: Date?,
+                                      trace: ((DeliveryStep) -> Void)?,
                                       completion: @escaping (MXResponse<MXEvent>) -> Void) {
             
         guard let eventStreamToken = syncResponseStoreManager.nextSyncToken() ?? store.eventStreamToken else {
@@ -616,7 +645,7 @@ public enum MXBackgroundSyncServiceError: Error {
             // from. Fetch the event alone instead, and decrypt it with the keys the main
             // application put into the shared crypto store.
             MXLog.debug("[MXBackgroundSyncService] launchBackgroundSync: No /sync token. Fetch the event with /event API.")
-            self._event(withEventId: eventId, inRoom: roomId, allowSync: false, keyBackupDeadline: keyBackupDeadline, completion: completion)
+            self._event(withEventId: eventId, inRoom: roomId, allowSync: false, keyBackupDeadline: keyBackupDeadline, trace: trace, completion: completion)
             return
         }
         
@@ -643,11 +672,15 @@ public enum MXBackgroundSyncServiceError: Error {
                     if let event = self.syncResponseStoreManager.event(withEventId: eventId, inRoom: roomId),
                        !self.crypto.canDecryptEvent(event),
                        (syncResponse.toDevice?.events ?? []).count > 0 {
-                        //  we got the event but not the keys to decrypt it. continue to sync
-                        self.launchBackgroundSync(forEventId: eventId, roomId: roomId, keyBackupDeadline: keyBackupDeadline, completion: completion)
+                        // Событие уже пришло. Следующий синк ждёт ключ, а не само сообщение.
+                        trace?(.synced)
+                        if event.isEncrypted && event.clear == nil {
+                            trace?(.waitingForKey)
+                        }
+                        self.launchBackgroundSync(forEventId: eventId, roomId: roomId, keyBackupDeadline: keyBackupDeadline, trace: trace, completion: completion)
                     } else {
                         //  do not allow to sync anymore
-                        self._event(withEventId: eventId, inRoom: roomId, allowSync: false, keyBackupDeadline: keyBackupDeadline, completion: completion)
+                        self._event(withEventId: eventId, inRoom: roomId, allowSync: false, keyBackupDeadline: keyBackupDeadline, trace: trace, completion: completion)
                     }
                 }
             case .failure(let error):
@@ -660,7 +693,7 @@ public enum MXBackgroundSyncServiceError: Error {
                 }
                 MXLog.debug("[MXBackgroundSyncService] launchBackgroundSync: MXRestClient.syncFromToken returned with error: \(String(describing: error))")
                 //  the /event API still knows the event, e.g. when the stored /sync token is too old to sync from
-                self._event(withEventId: eventId, inRoom: roomId, allowSync: false, keyBackupDeadline: keyBackupDeadline, completion: completion)
+                self._event(withEventId: eventId, inRoom: roomId, allowSync: false, keyBackupDeadline: keyBackupDeadline, trace: trace, completion: completion)
             }
         }
     }
