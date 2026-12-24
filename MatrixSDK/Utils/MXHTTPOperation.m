@@ -20,6 +20,7 @@
 
 #import <AFNetworking/AFNetworking.h>
 #import "MXError.h"
+#import "MXSDKOptions.h"
 
 #pragma mark - Constants definitions
 
@@ -42,10 +43,26 @@
     dispatch_block_t retryCancellation;
     dispatch_block_t completionHandler;
     BOOL httpComplete;
+    NSUInteger processingCount;
+    NSMutableArray<MXHTTPOperation *> *processingChildren;
 }
 @property (nonatomic, strong) NSError *lastHTTPError;
+- (void)finishProcessing;
 @end
 
+@interface MXHTTPProcessingLease ()
+@property (nonatomic, strong) MXHTTPOperation *owner;
+@end
+
+@implementation MXHTTPProcessingLease
+- (void)finish
+{
+    MXHTTPOperation *owner;
+    @synchronized (self) { owner = _owner; _owner = nil; }
+    [owner finishProcessing];
+}
+- (void)dealloc { [self finish]; }
+@end
 
 @implementation MXHTTPOperation
 
@@ -53,6 +70,47 @@
 @synthesize canceled = _canceled;
 @synthesize maxTotalAttempts = _maxTotalAttempts;
 @synthesize lastHTTPError = _lastHTTPError;
+
+// Processing tracking exists for the history feature only. Flag off: no lease (nil), the wrapped
+// block is returned as is and hasPendingProcessing stays NO, as before the feature.
+- (MXHTTPProcessingLease *)beginProcessing
+{
+    if (!MXSDKOptions.sharedInstance.preserveHistoryOnSlidingSyncGaps) return nil;
+    MXHTTPProcessingLease *lease = [MXHTTPProcessingLease new];
+    @synchronized (self) { processingCount++; }
+    lease.owner = self;
+    return lease;
+}
+
+- (void)finishProcessing
+{
+    @synchronized (self) { NSAssert(processingCount, @"Unbalanced processing lease"); processingCount--; }
+}
+
+- (dispatch_block_t)processingBlock:(dispatch_block_t)block
+{
+    MXHTTPProcessingLease *lease = [self beginProcessing];
+    if (!lease) return block ?: ^{};
+    return ^{ @try { if (block) block(); } @finally { [lease finish]; } };
+}
+
+- (BOOL)hasPendingProcessing
+{
+    NSArray<MXHTTPOperation *> *children;
+    BOOL pending;
+    @synchronized (self) { pending = processingCount != 0; children = [processingChildren copy]; }
+    for (MXHTTPOperation *child in children)
+    {
+        if (child.hasPendingProcessing) pending = YES;
+        else if (child.isHTTPRequestComplete)
+        {
+            // Завершённая дочерняя HTTP-операция не может запланировать новую попытку. Её продолжения
+            // SDK в очереди удерживают аренды обработки до доставки завершения HTTP.
+            @synchronized (self) { [processingChildren removeObjectIdenticalTo:child]; }
+        }
+    }
+    return pending;
+}
 
 - (NSNumber *)maxTotalAttempts { @synchronized (self) { return _maxTotalAttempts; } }
 - (void)setMaxTotalAttempts:(NSNumber *)limit
@@ -75,6 +133,7 @@
         _maxNumberOfTries = MXHTTPOPERATION_DEFAULT_MAX_RETRIES;
         _maxRetriesTime = MXHTTPOPERATION_DEFAULT_MAX_TIME_MS;
         _canceled = NO;
+        processingChildren = [NSMutableArray array];
     }
     return self;
 }
@@ -83,7 +142,11 @@
 {
     NSURLSessionDataTask *task;
     MXHTTPOperation *child;
+    NSArray<MXHTTPOperation *> *children;
     dispatch_block_t handler;
+    // Read once: flag off must not build (autoreleased) child collections that would keep
+    // operations alive past the caller's last reference, as 50302583 never did.
+    BOOL tracksChildren = MXSDKOptions.sharedInstance.preserveHistoryOnSlidingSyncGaps;
     @synchronized (self)
     {
         if (_canceled) return;
@@ -93,14 +156,16 @@
         _httpResponse = nil;
         task = _operation;
         _operation = nil;
-        child = chainedOperation;
+        if (tracksChildren) children = [processingChildren copy];
+        else child = chainedOperation;
         chainedOperation = nil;
         handler = cancellationHandler;
         cancellationHandler = nil;
     }
     // No callbacks or traversal of other operations while holding our lock.
     [task cancel];
-    [child cancel];
+    if (tracksChildren) { for (MXHTTPOperation *processingChild in children) [processingChild cancel]; }
+    else [child cancel];
     if (handler) handler();
 }
 
@@ -206,19 +271,44 @@
     }
     
     BOOL cancelled;
+    BOOL tracksChildren = MXSDKOptions.sharedInstance.preserveHistoryOnSlidingSyncGaps;
     // Serialize link changes (not HTTP work) so concurrent A->B / B->A cannot
     // create a retain cycle. cancel only detaches links and never takes this lock.
     @synchronized (MXHTTPOperation.class)
     {
-        for (MXHTTPOperation *cursor = operation; cursor;)
+        if (!tracksChildren)
         {
+            // Flag off: the stock chain walk (no autoreleased collections holding operations).
+            for (MXHTTPOperation *cursor = operation; cursor;)
+            {
+                if (cursor == self) return;
+                @synchronized (cursor) { cursor = cursor->chainedOperation; }
+            }
+        }
+        // Flag on: also walk previous children whose processing is still finishing.
+        else
+        {
+        NSMutableArray<MXHTTPOperation *> *pending = [NSMutableArray arrayWithObject:operation];
+        NSHashTable *visited = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+        while (pending.count)
+        {
+            MXHTTPOperation *cursor = pending.lastObject;
+            [pending removeLastObject];
             if (cursor == self) return;
-            @synchronized (cursor) { cursor = cursor->chainedOperation; }
+            if ([visited containsObject:cursor]) continue;
+            [visited addObject:cursor];
+            @synchronized (cursor)
+            {
+                [pending addObjectsFromArray:cursor->processingChildren];
+                if (cursor->chainedOperation) [pending addObject:cursor->chainedOperation];
+            }
+        }
         }
         NSURLSessionDataTask *task = operation.operation;
         @synchronized (self)
         {
             cancelled = _canceled;
+            if (tracksChildren && ![processingChildren containsObject:operation]) [processingChildren addObject:operation];
             chainedOperation = cancelled ? nil : operation;
             _operation = cancelled ? nil : task;
             creationDate = operation->creationDate;

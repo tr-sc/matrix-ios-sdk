@@ -19,6 +19,7 @@
 #import "TargetConditionals.h"
 
 #import <Photos/Photos.h>
+#import <os/lock.h>
 
 #import "MXMediaManager.h"
 #import "MXScanManager.h"
@@ -45,7 +46,108 @@ static MXMediaManager *sharedMediaManager = nil;
 
 // store the current cache size
 // avoid listing files because it is useless
+// Both values are read and written only on `MXMediaCacheSizeQueue()`.
 static NSUInteger storageCacheSize = 0;
+static BOOL storageCacheSizeKnown = NO;
+
+static void *const kMXMediaCacheSizeQueueKey = (void *)&kMXMediaCacheSizeQueueKey;
+
+/**
+ Serial queue that owns the cache size counter, the first scan of the cache
+ folder and the eviction of old files. The scan walks every file of the cache
+ (hundreds of MB, thousands of files), so it never runs on the caller's thread:
+ `writeMediaData:toFilePath:` is called on main by `MXMediaLoader`.
+ */
+static dispatch_queue_t MXMediaCacheSizeQueue(void)
+{
+    static dispatch_queue_t queue;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        queue = dispatch_queue_create("org.matrix.sdk.MXMediaManager.cacheSize", attr);
+        dispatch_queue_set_specific(queue, kMXMediaCacheSizeQueueKey, kMXMediaCacheSizeQueueKey, NULL);
+    });
+    return queue;
+}
+
+// Cache files written on the caller's thread whose size the queue has not
+// counted yet. A path enters the set before its file is written and leaves it
+// in its queued accounting block, so the folder scan and the eviction (both on
+// the queue) skip it: each file is counted once and no file is evicted before
+// it is counted.
+static NSCountedSet<NSString *> *mediaCachePendingPaths = nil;
+static os_unfair_lock mediaCachePendingPathsLock = OS_UNFAIR_LOCK_INIT;
+
+static void MXMediaCacheAddPendingPath(NSString *path)
+{
+    os_unfair_lock_lock(&mediaCachePendingPathsLock);
+    if (!mediaCachePendingPaths)
+    {
+        mediaCachePendingPaths = [NSCountedSet new];
+    }
+    [mediaCachePendingPaths addObject:path];
+    os_unfair_lock_unlock(&mediaCachePendingPathsLock);
+}
+
+static void MXMediaCacheRemovePendingPath(NSString *path)
+{
+    os_unfair_lock_lock(&mediaCachePendingPathsLock);
+    [mediaCachePendingPaths removeObject:path];
+    os_unfair_lock_unlock(&mediaCachePendingPathsLock);
+}
+
+static NSSet<NSString *> *MXMediaCachePendingPathsSnapshot(void)
+{
+    os_unfair_lock_lock(&mediaCachePendingPathsLock);
+    NSSet<NSString *> *snapshot = mediaCachePendingPaths.count ? [NSSet setWithSet:mediaCachePendingPaths] : [NSSet set];
+    os_unfair_lock_unlock(&mediaCachePendingPathsLock);
+    return snapshot;
+}
+
+/**
+ Size of the regular files under `folderPath`, as `MXTools folderSize:`, minus
+ the files still pending. The pending set is read after the walk: a pending file
+ the walk saw was added to the set before it was written, and its accounting
+ block cannot have run yet (the walk runs on the same serial queue).
+ */
+static NSUInteger MXMediaCacheFolderSizeExcludingPending(NSString *folderPath)
+{
+    if (!folderPath)
+    {
+        return 0;
+    }
+    
+    NSMutableDictionary<NSString *, NSNumber *> *sizes = [NSMutableDictionary dictionary];
+    NSDirectoryEnumerator<NSString *> *enumerator = [[NSFileManager defaultManager] enumeratorAtPath:folderPath];
+    for (NSString *relativePath in enumerator)
+    {
+        NSDictionary<NSFileAttributeKey, id> *attributes = enumerator.fileAttributes;
+        if ([attributes.fileType isEqualToString:NSFileTypeDirectory])
+        {
+            continue;
+        }
+        NSString *path = [folderPath stringByAppendingPathComponent:relativePath];
+        sizes[path] = @(attributes.fileSize);
+    }
+    
+    NSSet<NSString *> *pending = MXMediaCachePendingPathsSnapshot();
+    unsigned long long total = 0;
+    for (NSString *path in sizes)
+    {
+        if (![pending containsObject:path])
+        {
+            total += sizes[path].unsignedLongLongValue;
+        }
+    }
+    return (NSUInteger)total;
+}
+
+@interface MXMediaManager ()
+
++ (NSUInteger)cacheSizeOnQueueInFolder:(NSString *)cacheFolderPath;
++ (void)reduceCacheSizeOnQueueToInsert:(NSUInteger)sizeInBytes inFolder:(NSString *)cacheFolderPath;
+
+@end
 
 @implementation MXMediaManager
 
@@ -86,20 +188,38 @@ static NSMutableDictionary* uploadTableById = nil;
 
 + (BOOL)writeMediaData:(NSData *)mediaData toFilePath:(NSString*)filePath
 {
-    BOOL isCacheFile = [filePath hasPrefix:[MXMediaManager getCachePath]];
+    NSString *cacheFolderPath = [MXMediaManager getCachePath];
+    BOOL isCacheFile = cacheFolderPath && [filePath hasPrefix:cacheFolderPath];
+    NSString *insertedPath = [filePath copy];
+    
     if (isCacheFile)
     {
-        [MXMediaManager reduceCacheSizeToInsert:mediaData.length];
+        // Before the write: the queue never counts or evicts this file before
+        // its own accounting block below.
+        MXMediaCacheAddPendingPath(insertedPath);
     }
     
     if ([mediaData writeToFile:filePath atomically:YES])
     {
         if (isCacheFile)
         {
-            storageCacheSize += mediaData.length;
+            // Size accounting and eviction leave the caller's thread: the first
+            // call scans the whole cache folder. The new file is counted after the
+            // eviction, as when the eviction ran before the write.
+            NSUInteger insertedSize = mediaData.length;
+            dispatch_async(MXMediaCacheSizeQueue(), ^{
+                [MXMediaManager reduceCacheSizeOnQueueToInsert:insertedSize inFolder:cacheFolderPath];
+                storageCacheSize += insertedSize;
+                MXMediaCacheRemovePendingPath(insertedPath);
+            });
         }
         
         return YES;
+    }
+    
+    if (isCacheFile)
+    {
+        MXMediaCacheRemovePendingPath(insertedPath);
     }
     return NO;
 }
@@ -1022,7 +1142,24 @@ static NSMutableDictionary* fileBaseFromMimeType = nil;
 
 + (void)reduceCacheSizeToInsert:(NSUInteger)sizeInBytes
 {
-    if (([MXMediaManager cacheSize] + sizeInBytes) > [MXMediaManager maxAllowedCacheSize])
+    // Called on main (app going to background): the scan and the eviction run
+    // on the cache size queue.
+    NSString *cacheFolderPath = [MXMediaManager getCachePath];
+    dispatch_async(MXMediaCacheSizeQueue(), ^{
+        [MXMediaManager reduceCacheSizeOnQueueToInsert:sizeInBytes inFolder:cacheFolderPath];
+    });
+}
+
+/// Must run on `MXMediaCacheSizeQueue()`. `cacheFolderPath` is read on the
+/// caller's thread: the `mediaCachePath` static is not touched on the queue.
++ (void)reduceCacheSizeOnQueueToInsert:(NSUInteger)sizeInBytes inFolder:(NSString *)cacheFolderPath
+{
+    if (!cacheFolderPath)
+    {
+        return;
+    }
+    
+    if (([MXMediaManager cacheSizeOnQueueInFolder:cacheFolderPath] + sizeInBytes) > [MXMediaManager maxAllowedCacheSize])
     {
         
         NSString* thumbnailPath = [MXMediaManager cacheFolderPath:kMXMediaManagerAvatarThumbnailFolder];
@@ -1041,13 +1178,16 @@ static NSMutableDictionary* fileBaseFromMimeType = nil;
             maxSize = [MXMediaManager maxAllowedCacheSize] - sizeInBytes - 50 * 1024 * 1024;
         }
         
-        NSArray* filesList = [MXTools listFiles:mediaCachePath timeSorted:YES largeFilesFirst:YES];
+        NSArray* filesList = [MXTools listFiles:cacheFolderPath timeSorted:YES largeFilesFirst:YES];
+        // read after the listing, as in MXMediaCacheFolderSizeExcludingPending
+        NSSet<NSString *> *pendingPaths = MXMediaCachePendingPathsSnapshot();
         
         // list the files sorted by timestamp
         for(NSString* filepath in filesList)
         {
             // do not release the contact thumbnails : they must be released when the contacts are deleted
-            if (![filepath hasPrefix:thumbnailPath])
+            // nor the files written but not counted yet
+            if (![filepath hasPrefix:thumbnailPath] && ![pendingPaths containsObject:filepath])
             {
                 NSDictionary *fileAttributes = [[NSFileManager defaultManager] attributesOfItemAtPath:filepath error:nil];
                 
@@ -1071,16 +1211,28 @@ static NSMutableDictionary* fileBaseFromMimeType = nil;
 
 + (NSUInteger)cacheSize
 {
-    if (!mediaCachePath)
+    if (dispatch_get_specific(kMXMediaCacheSizeQueueKey) == kMXMediaCacheSizeQueueKey)
     {
-        // compute the path
-        mediaCachePath = [MXMediaManager getCachePath];
+        // A caller already on the queue never reaches here from the SDK; keep
+        // it safe without touching `mediaCachePath` off its threads.
+        return storageCacheSize;
     }
     
-    // assume that 0 means uninitialized
-    if (storageCacheSize == 0)
+    NSString *cacheFolderPath = [MXMediaManager getCachePath];
+    __block NSUInteger size = 0;
+    dispatch_sync(MXMediaCacheSizeQueue(), ^{
+        size = [MXMediaManager cacheSizeOnQueueInFolder:cacheFolderPath];
+    });
+    return size;
+}
+
+/// Must run on `MXMediaCacheSizeQueue()`: the first call scans the cache folder.
++ (NSUInteger)cacheSizeOnQueueInFolder:(NSString *)cacheFolderPath
+{
+    if (!storageCacheSizeKnown)
     {
-        storageCacheSize = (NSUInteger)[MXTools folderSize:mediaCachePath];
+        storageCacheSize = MXMediaCacheFolderSizeExcludingPending(cacheFolderPath);
+        storageCacheSizeKnown = YES;
     }
     
     return storageCacheSize;
@@ -1172,7 +1324,11 @@ static NSMutableDictionary* fileBaseFromMimeType = nil;
     mediaCachePath = nil;
     
     // force to recompute the cache size at next cacheSize call
-    storageCacheSize = 0;
+    // (queued after any accounting already in flight for the deleted folder)
+    dispatch_async(MXMediaCacheSizeQueue(), ^{
+        storageCacheSize = 0;
+        storageCacheSizeKnown = NO;
+    });
 }
 
 + (NSString*)getCachePath

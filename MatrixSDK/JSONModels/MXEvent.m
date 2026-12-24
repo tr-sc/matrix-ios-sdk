@@ -1390,4 +1390,28 @@ NSString *const kMXEventTypeStringCallNotifyUnstable = @"org.matrix.msc4075.call
     return event;
 }
 
+// Deep copy for durable history snapshots only (MXRoomHistoryContext): they must not share nested
+// JSON containers with live events. Plain -copy stays cheap; non-JSON values fall back to it.
+static NSDictionary *MXHistorySnapshotJSON(NSDictionary *json)
+{
+    if (!json || ![NSJSONSerialization isValidJSONObject:json]) return nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:json options:0 error:nil];
+    return data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+}
+
+- (MXEvent *)historySnapshotCopy
+{
+    NSDictionary *json = MXHistorySnapshotJSON(self.JSONDictionary);
+    if (!json) return [self copy];
+    MXEvent *event = [MXEvent modelFromJSON:json];
+
+    if (self.isEncrypted && self.clearEvent.JSONDictionary)
+    {
+        NSDictionary *clearJSON = MXHistorySnapshotJSON(self.clearEvent.JSONDictionary) ?: self.clearEvent.JSONDictionary;
+        event->_clearEvent = [MXEvent modelFromJSON:clearJSON];
+    }
+
+    return event;
+}
+
 @end

@@ -1134,16 +1134,22 @@
 
                 XCTAssertNotNil(roomPowerLevels);
 
-                // Check the user power level
+                // Начиная с v12 создатель получает полномочия из m.room.create.
                 XCTAssertNotNil(roomPowerLevels.users);
-                XCTAssertEqual(roomPowerLevels.users.count, 1);
-                XCTAssertEqualObjects(roomPowerLevels.users[bobRestClient.credentials.userId], [NSNumber numberWithUnsignedInteger: 100], @"By default power level of room creator is 100");
-
-                NSUInteger powerlLevel = [roomState powerLevelOfUserWithUserID:bobRestClient.credentials.userId];
-                XCTAssertEqual(powerlLevel, 100, @"By default power level of room creator is 100");
-
-                powerlLevel = [roomState powerLevelOfUserWithUserID:@"randomUserId"];
-                XCTAssertEqual(powerlLevel, roomPowerLevels.usersDefault, @"Power level of user with no attributed power level must default to usersDefault");
+                NSString *creator = bobRestClient.credentials.userId;
+                XCTAssertEqualObjects(roomState.creatorUserId, creator);
+                if ([roomState isMSC4289Supported])
+                {
+                    XCTAssertNil(roomPowerLevels.users[creator]);
+                    XCTAssertEqual([roomState powerLevelOfUserWithUserID:creator], NSIntegerMax);
+                }
+                else
+                {
+                    XCTAssertEqual(roomPowerLevels.users.count, 1);
+                    XCTAssertEqualObjects(roomPowerLevels.users[creator], @100);
+                    XCTAssertEqual([roomState powerLevelOfUserWithUserID:creator], 100);
+                }
+                XCTAssertEqual([roomState powerLevelOfUserWithUserID:@"randomUserId"], roomPowerLevels.usersDefault);
 
                 // Check minimum power level for actions
                 // Hope the HS will not change these values

@@ -651,6 +651,22 @@ NS_REFINED_FOR_SWIFT;
                            failure:(void (^)(NSError *error))failure NS_REFINED_FOR_SWIFT;
 
 /**
+ Get the content of an account_data event of the client (`GET /user/{userId}/account_data/{type}`).
+
+ @param type The event type of the account_data to get.
+ @param timeoutInSeconds The timeout of the request, -1 for the default one.
+ @param success A block object called when the operation succeeds. It provides the event content.
+ @param failure A block object called when the operation fails. The homeserver answers 404 `M_NOT_FOUND`
+                when the account has no event of this type.
+
+ @return a MXHTTPOperation instance.
+ */
+- (MXHTTPOperation*)accountDataOfType:(NSString*)type
+                              timeout:(NSTimeInterval)timeoutInSeconds
+                              success:(void (^)(NSDictionary *content))success
+                              failure:(void (^)(NSError *error))failure;
+
+/**
  Delete an account_data event for the client.
 
  @param type The event type of the account_data to delete (@see kMXAccountDataType* strings)
@@ -708,6 +724,22 @@ NS_REFINED_FOR_SWIFT;
  */
 - (MXHTTPOperation*)openIdToken:(void (^)(MXOpenIdToken *tokenObject))success
                         failure:(void (^)(NSError *error))failure;
+
+/**
+ The same token, asked for one service only (TRSC): `POST /_matrix/client/v3/user/{userId}/openid/request_token`
+ with `{"tr.sc.audience": audience}`. The homeserver keeps the audience with the token, and a service that
+ checks it accepts only a token made for it, so one handed to a call server or an integration manager
+ cannot be traded for that service's session. Those keep asking with `openIdToken:failure:`.
+
+ @param audience the name of the service: lower case letters, digits, '-', '.' and '_' (e.g. "channel-svc").
+ @param success A block object called when the operation succeeds.
+ @param failure A block object called when the operation fails.
+
+ @return a MXHTTPOperation instance.
+ */
+- (MXHTTPOperation*)openIdTokenForAudience:(NSString*)audience
+                                   success:(void (^)(MXOpenIdToken *tokenObject))success
+                                   failure:(void (^)(NSError *error))failure;
 
 
 #pragma mark - 3pid token request
@@ -2155,6 +2187,28 @@ NS_REFINED_FOR_SWIFT;
                                     success:(void (^)(MXSlidingSyncResponse *syncResponse))success
                                     failure:(void (^)(NSError *error))failure NS_REFINED_FOR_SWIFT;
 
+/**
+ The same request to another host that serves the Sliding Sync path (TRSC sync-edge), with this
+ client's access token and token refresh. The certificate is checked by the system only. One
+ HTTP client is kept per base URL, so moving between hosts never cancels a request in flight.
+
+ @param baseURL `https://host` without a path; nil sends the request to the homeserver.
+ */
+- (MXHTTPOperation *)slidingSyncWithRequest:(NSDictionary<NSString *, id> *)request
+                                    baseURL:(nullable NSString *)baseURL
+                                    success:(void (^)(MXSlidingSyncResponse *syncResponse))success
+                                    failure:(void (^)(NSError *error))failure NS_REFINED_FOR_SWIFT;
+
+
+/**
+ TRSC: opens the connection (DNS, TCP, TLS) of the HTTP client that the first sync will use before that sync
+ is sent, with one unauthenticated GET `_matrix/client/versions` whose answer is ignored. One try, no access
+ token, no token refresh: a cold start overlaps the handshake with the store mount instead of paying it after.
+
+ @param baseURL the sync-edge host as in `slidingSyncWithRequest:baseURL:success:failure:`; nil warms the
+                home server client.
+ */
+- (void)trscPrewarmConnectionToBaseURL:(nullable NSString *)baseURL NS_SWIFT_NAME(trscPrewarmConnection(toBaseURL:));
 
 #pragma mark - Directory operations
 /**

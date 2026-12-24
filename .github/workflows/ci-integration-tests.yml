@@ -62,6 +62,9 @@ jobs:
           uploadLogs: true
           httpPort: 8080
           disableRateLimiting: true
+          # Два теста MXNotificationCenter проверяют правило contains_display_name.
+          # Synapse с MSC4210 по умолчанию не отдаёт его клиентам.
+          customConfig: '{"experimental_features":{"msc4210_enabled":false}}'
 
       # Common setup
       # Note: GH actions do not support yaml anchor yet. We need to duplicate this for every job

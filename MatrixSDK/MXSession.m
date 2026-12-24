@@ -22,6 +22,7 @@
 
 #import <AFNetworking/AFNetworking.h>
 #import <os/signpost.h>
+#import <QuartzCore/QuartzCore.h>
 
 #import "MXSessionEventListener.h"
 
@@ -31,6 +32,7 @@
 #import "MXNoStore.h"
 #import "MXMemoryStore.h"
 #import "MXFileStore.h"
+#import "MXSQLiteStore.h"
 
 #import "MXDecryptionResult.h"
 
@@ -53,10 +55,13 @@
 
 #pragma mark - Constants definitions
 NSString *const kMXSessionStateDidChangeNotification = @"kMXSessionStateDidChangeNotification";
+NSString *const kMXSessionDidRefreshVersionsNotification = @"kMXSessionDidRefreshVersionsNotification";
 NSString *const kMXSessionNewRoomNotification = @"kMXSessionNewRoomNotification";
 NSString *const kMXSessionWillLeaveRoomNotification = @"kMXSessionWillLeaveRoomNotification";
 NSString *const kMXSessionDidLeaveRoomNotification = @"kMXSessionDidLeaveRoomNotification";
 NSString *const kMXSessionDidSyncNotification = @"kMXSessionDidSyncNotification";
+NSString *const kMXSessionTrscSyncRestartNotification = @"kMXSessionTrscSyncRestartNotification";
+NSString *const kMXSessionTrscSyncRestartReasonKey = @"reason";
 NSString *const kMXSessionInvitedRoomsDidChangeNotification = @"kMXSessionInvitedRoomsDidChangeNotification";
 NSString *const kMXSessionOnToDeviceEventNotification = @"kMXSessionOnToDeviceEventNotification";
 NSString *const kMXSessionIgnoredUsersDidChangeNotification = @"kMXSessionIgnoredUsersDidChangeNotification";
@@ -84,6 +89,7 @@ NSString *const kMXSessionNotificationErrorKey = @"error";
 NSString *const kMXSessionNotificationUserIdsArrayKey = @"userIds";
 
 NSString *const kMXSessionNoRoomTag = @"m.recent";  // Use the same value as matrix-react-sdk
+NSString *const kMXTrscChannelsSyncExtensionKey = @"tr.sc.channels";
 
 /**
  Default timeouts used by the events streams.
@@ -106,6 +112,11 @@ static const NSTimeInterval kMXSessionInviteJoinRetryInterval = 60;
  its echo has not come back. After that the synced value wins.
  */
 static const NSTimeInterval kMXSessionDirectRoomsEchoTimeout = 60;
+
+/**
+ Summaries and rooms mounted from the store per main runloop pass at launch.
+ */
+static const NSUInteger kMXSessionMountBatchSize = 50;
 
 
 // Block called when MSSession resume is complete
@@ -274,6 +285,24 @@ typedef void (^MXOnResumeDone)(void);
 @property (nonatomic, strong) NSMutableDictionary<NSString *, void (^)(NSError *)> *slidingSyncSubscriptionFailures;
 @property (nonatomic, copy) void (^slidingSyncRoomListReadyCallback)(void);
 @property (nonatomic) BOOL slidingSyncDidFallback;
+/** TRSC channels: a Sliding Sync request with a timeout is waiting for its answer. */
+@property (nonatomic) BOOL trscSlidingSyncLongPollInFlight;
+/** TRSC channels: the last answer moved only the extension; such cycles are not logged. */
+@property (nonatomic) BOOL trscLastAnswerWasFastPath;
+/** TRSC sync network watch (`MXSDKOptions.trscSyncNetWatchEnabled`); nil while the option is off. */
+@property (nonatomic, strong, nullable) MXTrscSyncNetWatch *trscNetWatch;
+/** TRSC: bumped by every restart; a retry scheduled before it is dropped (it would run a second loop). */
+@property (nonatomic) NSUInteger trscSyncRestartGeneration;
+/** TRSC: the callbacks of the Sliding Sync request in flight, handed to the request that replaces it. */
+@property (nonatomic, copy, nullable) void (^trscSlidingSyncSuccess)(void);
+@property (nonatomic, copy, nullable) void (^trscSlidingSyncFailure)(NSError *error);
+@property (nonatomic, copy, nullable) NSString *trscSlidingSyncPresence;
+/** TRSC: numbers the legacy /sync requests; an answer of a replaced one is dropped. */
+@property (nonatomic) NSUInteger trscLegacySyncRequestNumber;
+/** Обычный /sync можно перезапустить, пока нет успешного ответа и вызывающий код не ждёт завершения. */
+@property (nonatomic) BOOL trscLegacySyncCanRestart;
+/** TRSC (B9): rooms subscribed in the requests until an answer to one of them is handled. */
+@property (nonatomic, strong) NSMutableSet<NSString *> *trscNextRequestRoomIds;
 
 @end
 
@@ -448,9 +477,16 @@ typedef void (^MXOnResumeDone)(void);
     NSDate *startDate = [NSDate date];
     MXTaskProfile *taskProfile = [MXSDKOptions.sharedInstance.profiler startMeasuringTaskWithName:MXTaskProfileNameStartupMountData];
 
+    // TRSC iP12: db_open_ms и тайминги транзакций SQLite в журнал запуска.
+    if ([self.store conformsToProtocol:@protocol(MXTimelineStore)])
+    {
+        ((id<MXTimelineStore>)self.store).metricsDelegate = MXTrscStoreMetrics.shared;
+    }
+    CFTimeInterval storeOpenStarted = CACurrentMediaTime();
     MXWeakify(self);
     [self.store openWithCredentials:matrixRestClient.credentials onComplete:^{
         MXStrongifyAndReturnIfNil(self);
+        [MXTrscStoreMetrics reportStoreOpen:self.store milliseconds:(CACurrentMediaTime() - storeOpenStarted) * 1000];
         
         // Sanity check: The session may be closed before the end of store opening.
         if (!self->matrixRestClient)
@@ -460,15 +496,26 @@ typedef void (^MXOnResumeDone)(void);
 
         self.storeService.aggregations = [[MXAggregations alloc] initWithMatrixSession:self];
 
-        // Check if the user has enabled crypto
+        // Building the crypto module opens the Rust store (a 500k-round KDF) off the main thread and
+        // reads neither rooms nor summaries, while mounting the store needs neither crypto nor its
+        // keys. Run both at once so a cold start pays max(crypto, mount) instead of their sum. They
+        // join on the main thread below: `_crypto` is assigned and StoreDataReady is set only when both
+        // are done, so no sync (started from onStoreDataReady) and no decryption runs without crypto.
+        __block BOOL cryptoFinished = NO;
+        __block BOOL mountFinished = NO;
+        __block BOOL startupFailed = NO;
+        __block BOOL fixSummariesLastMessages = NO;
+        __block id<MXCrypto> builtCrypto = nil;
+
         MXWeakify(self);
-        [self initializeCryptoWithProgress:^(double progress) {
-            [self.startupProgress updateProgressForStage:MXSessionStartupStageStoreMigration progress:progress];
-            
-        } success:^(id<MXCrypto> crypto) {
+        void (^joinIfReady)(void) = ^{
             MXStrongifyAndReturnIfNil(self);
-            
-            self->_crypto = crypto;
+            if (!cryptoFinished || !mountFinished || startupFailed)
+            {
+                return;
+            }
+
+            self->_crypto = builtCrypto;
 
             // Sanity check: The session may be closed before the end of this operation.
             if (!self->matrixRestClient)
@@ -476,150 +523,64 @@ typedef void (^MXOnResumeDone)(void);
                 return;
             }
 
-            // Sliding Sync configuration/position is restored only by start,
-            // AFTER setStore. Mount its persisted user/account data and rooms
-            // now as well, without treating a Sliding Sync position as a
-            // classic /sync token or changing the selected sync transport.
-            BOOL hasSlidingSyncCheckpoint = MXSlidingSyncHasPersistedPosition(self.credentials);
-            if (self.store.isPermanent && (self.isEventStreamInitialised || hasSlidingSyncCheckpoint))
+            // Paginates and decrypts last messages, so it waits for crypto.
+            if (fixSummariesLastMessages)
             {
-                // Mount data from the permanent store
-                MXLogDebug(@"[MXSession] Loading room state events to build MXRoom objects...");
+                [self fixRoomsSummariesLastMessageWithMaxServerPaginationCount:MXRoomSummaryPaginationChunkSize
+                                                                         force:YES
+                                                                      progress:nil
+                                                                    completion:nil];
+            }
 
-                // Create myUser from the store
-                MXUser *myUser = [self.store userWithUserId:self->matrixRestClient.credentials.userId];
-                
-                // My user is a MXMyUser object
-                if ([myUser isKindOfClass:[MXMyUser class]])
+            MXLogDebug(@"[MXSession] Total time to mount SDK data from MXStore: %.0fms", [[NSDate date] timeIntervalSinceDate:startDate] * 1000);
+
+            [self setState:MXSessionStateStoreDataReady];
+
+            // The SDK client can use this data
+            onStoreDataReady();
+        };
+
+        // Check if the user has enabled crypto
+        [self initializeCryptoWithProgress:^(double progress) {
+            [self.startupProgress updateProgressForStage:MXSessionStartupStageStoreMigration progress:progress];
+            
+        } success:^(id<MXCrypto> crypto) {
+            builtCrypto = crypto;
+            cryptoFinished = YES;
+            joinIfReady();
+        } failure:^(NSError *error) {
+            // A failure can be reported synchronously; keep the join state on the main thread.
+            dispatch_block_t fail = ^{
+                if (startupFailed)
                 {
-                    self->_myUser = (MXMyUser *)myUser;
+                    return;
                 }
-                else
+                startupFailed = YES;
+                if (failure)
                 {
-                    self->_myUser = [[MXMyUser alloc] initWithUserId:myUser.userId ?: self.credentials.userId andDisplayname:myUser.displayname andAvatarUrl:myUser.avatarUrl];
+                    failure(error);
                 }
-                
-                self->_myUser.mxSession = self;
-                
-                // Use the cached agreement to identity server terms.
-                if (self.identityService)
-                {
-                    self.identityService.areAllTermsAgreed = self.store.areAllIdentityServerTermsAgreed;
-                }
-
-                // Load user account data
-                [self handleAccountData:self.store.userAccountData];
-                MXLogDebug(@"[MXSession] mounted cached profile: slidingCheckpoint=%@ user=%@ displayName=%@ accountData=%@",
-                           hasSlidingSyncCheckpoint ? @"YES" : @"NO",
-                           myUser ? @"present" : @"missing",
-                           self.myUser.displayname.length ? @"present" : @"missing",
-                           self.store.userAccountData.count ? @"present" : @"missing");
-
-                // Refresh identity server terms with complete account data
-                [self refreshIdentityServerServiceTerms];
-
-                // Load MXRoomSummaries from the store
-                NSDate *startDate2 = [NSDate date];
-
-                dispatch_group_t dispatchGroupRooms = dispatch_group_create();
-                NSUInteger numberOfSummaries = self.store.roomSummaryStore.countOfRooms;
-                taskProfile.units = numberOfSummaries;
-                NSArray<NSString *> *roomIDs = self.store.roomIds;
-                BOOL fixSummariesLastMessages = NO;
-                if (numberOfSummaries < roomIDs.count)
-                {
-                    MXLogWarning(@"[MXFileStore] Detected missing rooms, expected: %tu, got: %tu", roomIDs.count, numberOfSummaries);
-
-                    fixSummariesLastMessages = YES;
-                    //  remove all room summaries
-                    [self.store.roomSummaryStore removeAllSummaries];
-
-                    //  recreate room summaries
-                    for (NSString *roomID in roomIDs)
-                    {
-                        dispatch_group_enter(dispatchGroupRooms);
-
-                        [MXRoomState loadRoomStateFromStore:self.store
-                                                 withRoomId:roomID
-                                              matrixSession:self
-                                                 onComplete:^(MXRoomState *roomState) {
-                            MXRoomSummary *summary = [self getOrCreateRoomSummary:roomID];
-                            [self.roomSummaryUpdateDelegate session:self
-                                                  updateRoomSummary:summary
-                                                    withStateEvents:roomState.stateEvents
-                                                          roomState:roomState];
-                            [summary save:YES];
-                            dispatch_group_leave(dispatchGroupRooms);
-                        }];
-                    }
-                }
-
-                dispatch_group_notify(dispatchGroupRooms, dispatch_get_main_queue(), ^{
-
-                    NSArray<NSString*> *roomIds = self.store.roomSummaryStore.rooms;
-
-                    MXLogDebug(@"[MXSession] Read %lu room ids in %.0fms", (unsigned long)roomIds.count, [[NSDate date] timeIntervalSinceDate:startDate2] * 1000);
-
-                    // Fetch and materialise summaries on the store queue. In particular, encrypted
-                    // MXRoomLastMessage payloads must not be decrypted or unarchived on the main thread.
-                    [self.store.roomSummaryStore fetchAllSummaries:^(NSArray<id<MXRoomSummaryProtocol>> *summaries) {
-                        // Pre-warm roomSummaries cache to avoid N per-room store fetches in the loadRoom: loop.
-                        for (id<MXRoomSummaryProtocol> summary in summaries)
-                        {
-                            if (roomSummaries[summary.roomId] == nil)
-                            {
-                                MXRoomSummary *roomSummary = [[MXRoomSummary alloc] initWithSummaryModel:summary];
-                                [roomSummary setMatrixSession:self];
-                                roomSummaries[summary.roomId] = roomSummary;
-                            }
-                        }
-
-                        // Create MXRooms from their states stored in the store
-                        NSDate *startDate3 = [NSDate date];
-                        for (NSString *roomId in roomIds)
-                        {
-                            [self loadRoom:roomId];
-                        }
-
-                        MXLogDebug(@"[MXSession] Built %lu MXRooms in %.0fms", (unsigned long)self->rooms.count, [[NSDate date] timeIntervalSinceDate:startDate3] * 1000);
-
-                        if (fixSummariesLastMessages)
-                        {
-                            [self fixRoomsSummariesLastMessageWithMaxServerPaginationCount:MXRoomSummaryPaginationChunkSize
-                                                                                     force:YES
-                                                                                  progress:nil
-                                                                                completion:nil];
-                        }
-
-                        taskProfile.units = self->rooms.count;
-                        [MXSDKOptions.sharedInstance.profiler stopMeasuringTaskWithProfile:taskProfile];
-                        MXLogDebug(@"[MXSession] Total time to mount SDK data from MXStore: %.0fms", taskProfile.duration * 1000);
-
-                        [self setState:MXSessionStateStoreDataReady];
-
-                        // The SDK client can use this data
-                        onStoreDataReady();
-                    }];
-                });
+            };
+            if (NSThread.isMainThread)
+            {
+                fail();
             }
             else
             {
-                // Create self.myUser instance to expose the user id as soon as possible
-                self->_myUser = [[MXMyUser alloc] initWithUserId:self->matrixRestClient.credentials.userId];
-                self->_myUser.mxSession = self;
-                
-                MXLogDebug(@"[MXSession] Total time to mount SDK data from MXStore: %.0fms", [[NSDate date] timeIntervalSinceDate:startDate] * 1000);
-                
-                [self setState:MXSessionStateStoreDataReady];
-                
-                // The SDK client can use this data
-                onStoreDataReady();
+                dispatch_async(dispatch_get_main_queue(), fail);
             }
-        } failure:^(NSError *error) {
-            if (failure)
-            {
-                failure(error);
-            }
+        }];
+
+        // Crypto can fail synchronously (missing credentials): the start is over then, mount nothing.
+        if (startupFailed)
+        {
+            return;
+        }
+
+        [self mountStoreDataWithTaskProfile:taskProfile completion:^(BOOL needsLastMessagesFix) {
+            fixSummariesLastMessages = needsLastMessagesFix;
+            mountFinished = YES;
+            joinIfReady();
         }];
 
     } failure:^(NSError *error) {
@@ -630,6 +591,172 @@ typedef void (^MXOnResumeDone)(void);
             failure(error);
         }
     }];
+}
+
+/// Mounts user, account data, summaries and rooms from the store. Calls `completion` on the main
+/// thread once `rooms` is complete. Does not touch `crypto`: it runs while the crypto module is built.
+- (void)mountStoreDataWithTaskProfile:(MXTaskProfile *)taskProfile completion:(void (^)(BOOL needsLastMessagesFix))completion
+{
+    // Sliding Sync configuration/position is restored only by start,
+    // AFTER setStore. Mount its persisted user/account data and rooms
+    // now as well, without treating a Sliding Sync position as a
+    // classic /sync token or changing the selected sync transport.
+    BOOL hasSlidingSyncCheckpoint = MXSlidingSyncHasPersistedPosition(self.credentials);
+    if (!(self.store.isPermanent && (self.isEventStreamInitialised || hasSlidingSyncCheckpoint)))
+    {
+        // Create self.myUser instance to expose the user id as soon as possible
+        _myUser = [[MXMyUser alloc] initWithUserId:matrixRestClient.credentials.userId];
+        _myUser.mxSession = self;
+        completion(NO);
+        return;
+    }
+
+    // Mount data from the permanent store
+    MXLogDebug(@"[MXSession] Loading room state events to build MXRoom objects...");
+
+    // Create myUser from the store
+    MXUser *myUser = [self.store userWithUserId:matrixRestClient.credentials.userId];
+    
+    // My user is a MXMyUser object
+    if ([myUser isKindOfClass:[MXMyUser class]])
+    {
+        _myUser = (MXMyUser *)myUser;
+    }
+    else
+    {
+        _myUser = [[MXMyUser alloc] initWithUserId:myUser.userId ?: self.credentials.userId andDisplayname:myUser.displayname andAvatarUrl:myUser.avatarUrl];
+    }
+    
+    _myUser.mxSession = self;
+    
+    // Use the cached agreement to identity server terms.
+    if (self.identityService)
+    {
+        self.identityService.areAllTermsAgreed = self.store.areAllIdentityServerTermsAgreed;
+    }
+
+    // Load user account data
+    [self handleAccountData:self.store.userAccountData];
+    MXLogDebug(@"[MXSession] mounted cached profile: slidingCheckpoint=%@ user=%@ displayName=%@ accountData=%@",
+               hasSlidingSyncCheckpoint ? @"YES" : @"NO",
+               myUser ? @"present" : @"missing",
+               self.myUser.displayname.length ? @"present" : @"missing",
+               self.store.userAccountData.count ? @"present" : @"missing");
+
+    // Refresh identity server terms with complete account data
+    [self refreshIdentityServerServiceTerms];
+
+    // Load MXRoomSummaries from the store
+    NSDate *startDate2 = [NSDate date];
+
+    dispatch_group_t dispatchGroupRooms = dispatch_group_create();
+    NSUInteger numberOfSummaries = self.store.roomSummaryStore.countOfRooms;
+    taskProfile.units = numberOfSummaries;
+    NSArray<NSString *> *roomIDs = self.store.roomIds;
+    BOOL fixSummariesLastMessages = NO;
+    if (numberOfSummaries < roomIDs.count)
+    {
+        MXLogWarning(@"[MXFileStore] Detected missing rooms, expected: %tu, got: %tu", roomIDs.count, numberOfSummaries);
+
+        fixSummariesLastMessages = YES;
+        //  remove all room summaries
+        [self.store.roomSummaryStore removeAllSummaries];
+
+        //  recreate room summaries
+        for (NSString *roomID in roomIDs)
+        {
+            dispatch_group_enter(dispatchGroupRooms);
+
+            [MXRoomState loadRoomStateFromStore:self.store
+                                     withRoomId:roomID
+                                  matrixSession:self
+                                     onComplete:^(MXRoomState *roomState) {
+                MXRoomSummary *summary = [self getOrCreateRoomSummary:roomID];
+                [self.roomSummaryUpdateDelegate session:self
+                                      updateRoomSummary:summary
+                                        withStateEvents:roomState.stateEvents
+                                              roomState:roomState];
+                [summary save:YES];
+                dispatch_group_leave(dispatchGroupRooms);
+            }];
+        }
+    }
+
+    MXWeakify(self);
+    dispatch_group_notify(dispatchGroupRooms, dispatch_get_main_queue(), ^{
+        MXStrongifyAndReturnIfNil(self);
+
+        NSArray<NSString*> *roomIds = self.store.roomSummaryStore.rooms;
+
+        MXLogDebug(@"[MXSession] Read %lu room ids in %.0fms", (unsigned long)roomIds.count, [[NSDate date] timeIntervalSinceDate:startDate2] * 1000);
+
+        // Fetch and materialise summaries on the store queue. In particular, encrypted
+        // MXRoomLastMessage payloads must not be decrypted or unarchived on the main thread.
+        MXWeakify(self);
+        [self.store.roomSummaryStore fetchAllSummaries:^(NSArray<id<MXRoomSummaryProtocol>> *summaries) {
+            MXStrongifyAndReturnIfNil(self);
+            NSDate *startDate3 = [NSDate date];
+
+            // Pre-warm roomSummaries cache to avoid N per-room store fetches in the loadRoom: step,
+            // then create MXRooms from their states stored in the store.
+            MXWeakify(self);
+            [self mountInMainBatchesWithCount:summaries.count from:0 step:^(NSUInteger index) {
+                id<MXRoomSummaryProtocol> summary = summaries[index];
+                if (self->roomSummaries[summary.roomId] == nil)
+                {
+                    MXRoomSummary *roomSummary = [[MXRoomSummary alloc] initWithSummaryModel:summary];
+                    [roomSummary setMatrixSession:self];
+                    self->roomSummaries[summary.roomId] = roomSummary;
+                }
+            } completion:^{
+                MXStrongifyAndReturnIfNil(self);
+                MXWeakify(self);
+                [self mountInMainBatchesWithCount:roomIds.count from:0 step:^(NSUInteger index) {
+                    [self loadRoom:roomIds[index]];
+                } completion:^{
+                    MXStrongifyAndReturnIfNil(self);
+                    MXLogDebug(@"[MXSession] Built %lu MXRooms in %.0fms", (unsigned long)self->rooms.count, [[NSDate date] timeIntervalSinceDate:startDate3] * 1000);
+                    // Measures the mount itself; the crypto build runs alongside and is not part of it.
+                    taskProfile.units = self->rooms.count;
+                    [MXSDKOptions.sharedInstance.profiler stopMeasuringTaskWithProfile:taskProfile];
+                    completion(fixSummariesLastMessages);
+                }];
+            }];
+        }];
+    });
+}
+
+/// Runs `step` for indexes [from, count) on the main thread, `kMXSessionMountBatchSize` per runloop
+/// pass. Building every summary and MXRoom in one pass held the main thread for the whole account at
+/// launch (first frame, touches); between batches the runloop can draw and handle input. The caller
+/// sets StoreDataReady only from `completion`, so clients of that state always see complete `rooms`.
+/// Stops without calling `completion` if the session is closed meanwhile.
+- (void)mountInMainBatchesWithCount:(NSUInteger)count
+                               from:(NSUInteger)from
+                               step:(void (^)(NSUInteger index))step
+                         completion:(dispatch_block_t)completion
+{
+    NSUInteger end = MIN(from + kMXSessionMountBatchSize, count);
+    for (NSUInteger index = from; index < end; index++)
+    {
+        step(index);
+    }
+
+    if (end >= count)
+    {
+        completion();
+        return;
+    }
+
+    MXWeakify(self);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        MXStrongifyAndReturnIfNil(self);
+        if (!self->matrixRestClient)
+        {
+            return;
+        }
+        [self mountInMainBatchesWithCount:count from:end step:step completion:completion];
+    });
 }
 
 - (void)initializeCryptoWithProgress:(void (^)(double))progress
@@ -683,6 +810,19 @@ typedef void (^MXOnResumeDone)(void);
     
     // Check whether this is the initial sync
     BOOL isInitialSync = !self.isEventStreamInitialised;
+    // TRSC iP12: live_insert_ms считается от этого места — ответ разобран и дошёл до сессии.
+    if (MXTrscStoreMetrics.sink && !isInitialSync)
+    {
+        NSMutableArray<NSString *> *syncEventIds = [NSMutableArray array];
+        for (MXRoomSync *roomSync in syncResponse.rooms.join.allValues)
+        {
+            for (MXEvent *event in roomSync.timeline.events)
+            {
+                if (event.eventId) [syncEventIds addObject:event.eventId];
+            }
+        }
+        [MXTrscStoreMetrics noteSyncEventIds:syncEventIds];
+    }
 
     [self handleCryptoEventsInSyncResponse:syncResponse onComplete:^{
         
@@ -976,7 +1116,17 @@ typedef void (^MXOnResumeDone)(void);
             // Commit store changes
             if ([self.store respondsToSelector:@selector(commitWithCompletion:)])
             {
-                [self.store commitWithCompletion:storeCompletion];
+                // TRSC iP12: sync_persist_ms — запись этого ответа в стор.
+                id<MXStore> persistStore = self.store;
+                NSUInteger persistEvents = 0;
+                for (MXRoomSync *roomSync in syncResponse.rooms.join.allValues) persistEvents += roomSync.timeline.events.count;
+                for (MXRoomSync *roomSync in syncResponse.rooms.leave.allValues) persistEvents += roomSync.timeline.events.count;
+                NSUInteger persistRooms = syncResponse.rooms.join.count + syncResponse.rooms.invite.count + syncResponse.rooms.leave.count;
+                [MXTrscStoreMetrics beginSyncPersistOfStore:persistStore events:persistEvents rooms:persistRooms initial:isInitialSync];
+                [self.store commitWithCompletion:^{
+                    [MXTrscStoreMetrics endSyncPersistOfStore:persistStore];
+                    if (storeCompletion) storeCompletion();
+                }];
             }
             else if (storeCompletion)
             {
@@ -1026,25 +1176,51 @@ typedef void (^MXOnResumeDone)(void);
     return MXSlidingSyncPersistenceKey(self.credentials);
 }
 
-- (void)persistSlidingSyncState
+- (NSDictionary *)slidingSyncStateWithPosition:(NSString *)position connectionId:(NSString *)connectionId toDevicePosition:(NSString *)toDevicePosition
 {
-    if (!self.slidingSyncPosition.length) return;
-    NSDictionary *state = @{
-        @"position": self.slidingSyncPosition,
-        @"connectionId": self.slidingSyncConnectionId ?: @"",
-        @"toDevicePosition": self.slidingSyncToDevicePosition ?: @"",
+    return @{
+        @"position": position,
+        @"connectionId": connectionId ?: @"",
+        @"toDevicePosition": toDevicePosition ?: @"",
         @"roomOrder": self.slidingSyncRoomOrder ?: @[],
         @"bumpStamps": self.slidingSyncBumpStamps ?: @{},
         @"total": @(self.slidingSyncTotalRoomCount),
         @"excludedRoomIds": self.slidingSyncExcludedRoomIds.allObjects ?: @[],
         @"needsListRefresh": @(self.slidingSyncNeedsListRefresh)
     };
+}
+
+/// TRSC ADR-0022: on `MXSQLiteStore` the Sliding Sync state goes into the store before the response's commit, so the
+/// position and the response's events land in one transaction. NSUserDefaults keeps the copy MXFileStore relies on.
+- (void)stageSlidingSyncStateInStoreWithPosition:(NSString *)position connectionId:(NSString *)connectionId toDevicePosition:(NSString *)toDevicePosition
+{
+    if (!position.length || ![self.store isKindOfClass:MXSQLiteStore.class]) return;
+    ((MXSQLiteStore *)self.store).trscSlidingSyncState = [self slidingSyncStateWithPosition:position connectionId:connectionId toDevicePosition:toDevicePosition];
+}
+
+- (void)persistSlidingSyncState
+{
+    if (!self.slidingSyncPosition.length) return;
+    NSDictionary *state = [self slidingSyncStateWithPosition:self.slidingSyncPosition
+                                                connectionId:self.slidingSyncConnectionId
+                                            toDevicePosition:self.slidingSyncToDevicePosition];
     [NSUserDefaults.standardUserDefaults setObject:state forKey:self.slidingSyncPersistenceKey];
+    if ([self.store isKindOfClass:MXSQLiteStore.class])
+    {
+        // The fields set after the commit (to-device position) reach the database with the next commit.
+        ((MXSQLiteStore *)self.store).trscSlidingSyncState = state;
+    }
 }
 
 - (void)restoreSlidingSyncStateWithConfiguration:(MXSlidingSyncConfiguration *)configuration
 {
     NSDictionary *persisted = [NSUserDefaults.standardUserDefaults dictionaryForKey:self.slidingSyncPersistenceKey];
+    if ([self.store isKindOfClass:MXSQLiteStore.class])
+    {
+        // Written in the same transaction as the data it describes: never ahead of the store, unlike NSUserDefaults.
+        // A new database has none, so the old store's position is not reused.
+        persisted = ((MXSQLiteStore *)self.store).trscSlidingSyncState;
+    }
     if (persisted && self.store.roomSummaryStore.countOfRooms == 0)
     {
         // A cache clear must not resurrect a stale server position/order from
@@ -1655,6 +1831,8 @@ static NSDictionary *MXSlidingSyncExtensionRooms(NSDictionary *extensions, NSStr
     // Cancel the current server request (if any)
     [eventStreamRequest cancel];
     eventStreamRequest = nil;
+    [self.trscNetWatch stop];
+    self.trscNetWatch = nil;
 
     // Flush pending direct room operations
     [directRoomsOperationsQueue removeAllObjects];
@@ -2086,12 +2264,221 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
         MXLogDebug(@"[MXSession][SlidingSync] list_refresh request loaded=%tu total=%tu rangeEnd=%tu",
                    self.slidingSyncRoomOrder.count, self.slidingSyncTotalRoomCount, self.slidingSyncRangeEnd);
     }
-    return [self.slidingSyncConfiguration requestDictionaryWithPosition:position
-                                                          connectionId:connectionId
-                                                                ranges:@[@[@0, @(self.slidingSyncRangeEnd)]]
-                                                     roomSubscriptions:refresh ? nil : self.slidingSyncSubscriptions.allObjects
-                                                 openRoomSubscriptions:refresh ? nil : self.slidingSyncOpenRooms.allObjects
-                                                               timeout:serverTimeout setPresence:setPresence];
+    NSDictionary *request = [self.slidingSyncConfiguration requestDictionaryWithPosition:position
+                                                                           connectionId:connectionId
+                                                                                 ranges:@[@[@0, @(self.slidingSyncRangeEnd)]]
+                                                                      roomSubscriptions:refresh ? nil : self.slidingSyncSubscriptions.allObjects
+                                                                  openRoomSubscriptions:refresh ? nil : [self trscOpenRoomIdsForRequest]
+                                                                                timeout:serverTimeout setPresence:setPresence];
+    // TRSC channels: asked for on every request and never written into the configuration, so the
+    // cursor and the open channels are always the current ones.
+    NSDictionary *channels = [self.trscChannelsDelegate trscChannelsExtensionForSession:self];
+    if (!channels.count) return request;
+    NSMutableDictionary *withChannels = request.mutableCopy;
+    NSMutableDictionary *extensions = [request[@"extensions"] mutableCopy] ?: [NSMutableDictionary dictionary];
+    extensions[kMXTrscChannelsSyncExtensionKey] = channels;
+    withChannels[@"extensions"] = extensions;
+    return withChannels;
+}
+
+/**
+ TRSC channels: hands the extension of an answer to the delegate.
+
+ @return YES for an answer in which nothing but the extension moved (same `pos`, no rooms, no lists,
+ no other extension): it is not converted, handled or stored.
+ */
+- (BOOL)handleTrscChannelsInSlidingSyncResponse:(MXSlidingSyncResponse *)response
+                              requestedChannels:(BOOL)requestedChannels
+                              requestedPosition:(NSString *)requestedPosition
+{
+    id<MXTrscChannelsSyncDelegate> delegate = self.trscChannelsDelegate;
+    if (!delegate) return NO;
+    id channels = response.extensions[kMXTrscChannelsSyncExtensionKey];
+    if (![channels isKindOfClass:NSDictionary.class])
+    {
+        if (requestedChannels) [delegate trscChannelsSessionDidReceiveAnswerWithoutExtension:self];
+        return NO;
+    }
+    BOOL fastPath = requestedPosition.length
+        && [requestedPosition isEqualToString:response.position]
+        && !response.rooms.count
+        && !response.lists.count
+        && response.extensions.count == 1;
+    [delegate session:self didReceiveTrscChannelsExtension:channels fastPath:fastPath];
+    return fastPath;
+}
+
+/** TRSC channels: whether a failed request to sync-edge says anything about sync-edge. */
+- (BOOL)shouldReportTrscChannelsSyncFailure:(NSError *)error
+{
+    if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) return NO;
+    if ([self isSlidingSyncUnknownPositionError:error]) return NO;
+    // Offline every host fails; that is no reason to leave the one in use.
+    return [AFNetworkReachabilityManager sharedManager].isReachable;
+}
+
+- (void)trscChannelsRestartLongPoll
+{
+    if (!self.trscSlidingSyncLongPollInFlight || !self.slidingSyncConfiguration || !eventStreamRequest) return;
+    if (self.state != MXSessionStateRunning) return;
+    MXLogDebug(@"[MXSession][SlidingSync] long-poll restarted for the channels extension");
+    self.trscSlidingSyncLongPollInFlight = NO;
+    // A new identifier first: the cancelled request's answer, whichever comes, is then ignored.
+    self.slidingSyncRequestIdentifier = NSUUID.UUID.UUIDString;
+    [eventStreamRequest cancel];
+    [self serverSlidingSyncWithServerTimeout:([self canRefreshSlidingSyncList] ? 0 : SERVER_TIMEOUT_MS) success:nil failure:nil setPresence:self.preferredSyncPresenceString];
+}
+
+#pragma mark - TRSC sync network watch
+
+/** `NWPathMonitor`; tests override it with a source they drive. */
+- (id<MXTrscNetworkPathSource>)trscMakeNetworkPathSource
+{
+    return [MXTrscNWPathMonitorSource new];
+}
+
+/** The network watch while `trscSyncNetWatchEnabled` is on: started with the first request after the option
+ went on, stopped with the first one after it went off. */
+- (MXTrscSyncNetWatch *)trscNetWatchForRequest
+{
+    if (!MXSDKOptions.sharedInstance.trscSyncNetWatchEnabled)
+    {
+        [self.trscNetWatch stop];
+        self.trscNetWatch = nil;
+        return nil;
+    }
+    if (!self.trscNetWatch)
+    {
+        MXTrscSyncNetWatch *watch = [[MXTrscSyncNetWatch alloc] initWithPathSource:[self trscMakeNetworkPathSource]];
+        MXWeakify(self);
+        watch.onRestart = ^BOOL(MXTrscSyncRestartReason reason) {
+            MXStrongifyAndReturnValueIfNil(self, NO);
+            return [self trscRestartSyncWithReason:reason];
+        };
+        [watch start];
+        self.trscNetWatch = watch;
+    }
+    return self.trscNetWatch;
+}
+
+- (BOOL)trscRestartSyncWithReason:(MXTrscSyncRestartReason)reason
+{
+    NSString *path = self.trscNetWatch.currentPath.interfaceDescription ?: @"unknown";
+    BOOL restartable = NO;
+    switch (_state)
+    {
+        case MXSessionStateRunning:
+        case MXSessionStateSyncInProgress:
+        case MXSessionStateHomeserverNotReachable:
+        case MXSessionStateSyncError:
+            restartable = YES;
+            break;
+        default:
+            break;
+    }
+    // A legacy request whose caller waits (the first sync of `start`) would report the cancel as its failure.
+    if (!eventStreamRequest || !restartable || (!self.slidingSyncConfiguration && !self.trscLegacySyncCanRestart))
+    {
+        MXLogDebug(@"[MXSession][SyncNet] sync_restart_declined reason=%@ state=%@ request=%@ path=%@",
+                   reason, [MXTools readableSessionState:_state], eventStreamRequest ? @"YES" : @"NO", path);
+        return NO;
+    }
+
+    MXLogDebug(@"[MXSession][SyncNet] sync_restart reason=%@ state=%@ loop=%@ path=%@",
+               reason, [MXTools readableSessionState:_state], self.slidingSyncConfiguration ? @"sliding" : @"legacy", path);
+    // Retries scheduled by `handleServerSyncError` belong to the replaced request.
+    self.trscSyncRestartGeneration++;
+    if (_state == MXSessionStateHomeserverNotReachable || _state == MXSessionStateSyncError)
+    {
+        [self setState:MXSessionStateSyncInProgress];
+    }
+
+    if (self.slidingSyncConfiguration)
+    {
+        self.trscSlidingSyncLongPollInFlight = NO;
+        // A new identifier first: the cancelled request's answer, whichever comes, is then ignored.
+        self.slidingSyncRequestIdentifier = NSUUID.UUID.UUIDString;
+        [eventStreamRequest cancel];
+        // The sync may go to sync-edge; sends go to the homeserver, whose connection also died with the path.
+        BOOL networkReason = [reason isEqualToString:MXTrscSyncRestartReasonNetworkChange]
+            || [reason isEqualToString:MXTrscSyncRestartReasonNetworkRestored];
+        if (networkReason && [self.trscChannelsDelegate trscChannelsSyncBaseURLForSession:self].length)
+        {
+            [matrixRestClient trscPrewarmConnectionToBaseURL:nil];
+        }
+        [self serverSlidingSyncWithServerTimeout:0
+                                         success:self.trscSlidingSyncSuccess
+                                         failure:self.trscSlidingSyncFailure
+                                     setPresence:self.trscSlidingSyncPresence ?: self.preferredSyncPresenceString];
+    }
+    else
+    {
+        MXHTTPOperation *replaced = eventStreamRequest;
+        eventStreamRequest = nil;
+        [replaced cancel];
+        [self serverSyncWithServerTimeout:0 success:nil failure:nil clientTimeout:CLIENT_TIMEOUT_MS setPresence:self.preferredSyncPresenceString];
+    }
+
+    [[NSNotificationCenter defaultCenter] postNotificationName:kMXSessionTrscSyncRestartNotification
+                                                        object:self
+                                                      userInfo:@{kMXSessionTrscSyncRestartReasonKey: reason}];
+    return YES;
+}
+
+- (void)trscSubscribeRoomsInNextSyncRequest:(NSArray<NSString *> *)roomIds
+{
+    if (!roomIds.count || !self.slidingSyncConfiguration) return;
+    if (!self.trscNextRequestRoomIds) self.trscNextRequestRoomIds = [NSMutableSet set];
+    [self.trscNextRequestRoomIds addObjectsFromArray:roomIds];
+    MXLogDebug(@"[MXSession][SlidingSync] next request subscribes rooms=%tu", self.trscNextRequestRoomIds.count);
+    // A long-poll in flight would carry the subscription only after its answer, up to the server timeout.
+    if (self.trscSlidingSyncLongPollInFlight && _state == MXSessionStateRunning)
+    {
+        [self trscRestartSyncWithReason:MXTrscSyncRestartReasonSubscription];
+    }
+}
+
+/** The open rooms and the rooms of `trscSubscribeRoomsInNextSyncRequest:`. */
+- (NSArray<NSString *> *)trscOpenRoomIdsForRequest
+{
+    if (!self.trscNextRequestRoomIds.count) return self.slidingSyncOpenRooms.allObjects;
+    NSMutableSet<NSString *> *roomIds = [NSMutableSet setWithArray:self.slidingSyncOpenRooms.allObjects];
+    [roomIds unionSet:self.trscNextRequestRoomIds];
+    return roomIds.allObjects;
+}
+
+/**
+ What follows a handled answer: the next window of background hydration, or the next long-poll.
+ `success` is the caller's of the first request.
+ */
+- (void)continueSlidingSyncAfterResponseWithRequestIdentifier:(NSString *)requestIdentifier
+                                                       success:(void (^)(void))success
+                                                       failure:(void (^)(NSError *error))failure
+                                                   setPresence:(NSString *)setPresence
+{
+    NSUInteger total = self.slidingSyncTotalRoomCount;
+    if (self.slidingSyncConfiguration.backgroundHydrationEnabled && self.roomListReady && self.slidingSyncRangeEnd + 1 < total)
+    {
+        NSUInteger expandedEnd = MAX(self.slidingSyncConfiguration.expandedWindowSize, 1) - 1;
+        if (self.slidingSyncRangeEnd < expandedEnd) self.slidingSyncRangeEnd = MIN(expandedEnd, total - 1);
+        else self.slidingSyncRangeEnd = MIN(self.slidingSyncRangeEnd + MAX(self.slidingSyncConfiguration.backgroundBatchSize, 1), total - 1);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self->eventStreamRequest && [self.slidingSyncRequestIdentifier isEqual:requestIdentifier] && self.state != MXSessionStatePaused && self.state != MXSessionStatePauseRequested)
+                    [self serverSlidingSyncWithServerTimeout:0 success:success failure:failure setPresence:setPresence];
+            });
+        });
+        return;
+    }
+
+    if (self.state != MXSessionStatePauseRequested && self.state != MXSessionStatePaused)
+    {
+        [self setState:MXSessionStateRunning];
+        os_signpost_event_emit(os_log_create("org.matrix.sdk", "SlidingSyncStartup"), OS_SIGNPOST_ID_EXCLUSIVE, "running");
+        [self serverSlidingSyncWithServerTimeout:([self canRefreshSlidingSyncList] ? 0 : SERVER_TIMEOUT_MS) success:nil failure:nil setPresence:self.preferredSyncPresenceString];
+    }
+    if (success) success();
 }
 
 - (void)serverSlidingSyncWithServerTimeout:(NSUInteger)serverTimeout
@@ -2108,14 +2495,43 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
     NSDate *startedAt = NSDate.date;
     NSUInteger requestedRangeEnd = self.slidingSyncRangeEnd;
     NSString *requestedPosition = request[@"pos"];
-    MXLogDebug(@"[MXSession][SlidingSync] request range=0..%tu timeout=%tu loaded=%tu total=%tu hydration=%@ position=%@",
-               requestedRangeEnd, [request[@"timeout"] unsignedIntegerValue], self.slidingSyncRoomOrder.count, self.slidingSyncTotalRoomCount,
-               self.slidingSyncConfiguration.backgroundHydrationEnabled ? @"YES" : @"NO",
-               requestedPosition.length ? @"present" : @"missing");
+    BOOL requestedChannels = request[@"extensions"][kMXTrscChannelsSyncExtensionKey] != nil;
+    NSString *syncBaseURL = [self.trscChannelsDelegate trscChannelsSyncBaseURLForSession:self];
+    self.trscSlidingSyncLongPollInFlight = [request[@"timeout"] unsignedIntegerValue] > 0;
+    if (!self.trscLastAnswerWasFastPath)
+    {
+        MXLogDebug(@"[MXSession][SlidingSync] request range=0..%tu timeout=%tu loaded=%tu total=%tu hydration=%@ position=%@ host=%@",
+                   requestedRangeEnd, [request[@"timeout"] unsignedIntegerValue], self.slidingSyncRoomOrder.count, self.slidingSyncTotalRoomCount,
+                   self.slidingSyncConfiguration.backgroundHydrationEnabled ? @"YES" : @"NO",
+                   requestedPosition.length ? @"present" : @"missing",
+                   syncBaseURL.length ? @"sync-edge" : @"homeserver");
+    }
+    // TRSC: what a restart hands to the request that replaces this one, and the rooms of
+    // `trscSubscribeRoomsInNextSyncRequest:` this request subscribes.
+    self.trscSlidingSyncSuccess = success;
+    self.trscSlidingSyncFailure = failure;
+    self.trscSlidingSyncPresence = setPresence;
+    NSDictionary *requestedSubscriptions = request[@"room_subscriptions"];
+    NSSet<NSString *> *requestedNextRoomIds = [self.trscNextRequestRoomIds objectsPassingTest:^BOOL(NSString *roomId, BOOL *stop) {
+        return requestedSubscriptions[roomId] != nil;
+    }];
+    [[self trscNetWatchForRequest] syncRequestDidStartWithServerTimeout:[request[@"timeout"] unsignedIntegerValue]];
     MXWeakify(self);
-    eventStreamRequest = [matrixRestClient slidingSyncWithRequest:request success:^(MXSlidingSyncResponse *response) {
+    eventStreamRequest = [matrixRestClient slidingSyncWithRequest:request baseURL:syncBaseURL success:^(MXSlidingSyncResponse *response) {
         MXStrongifyAndReturnIfNil(self);
         if (!self->eventStreamRequest || ![self.slidingSyncRequestIdentifier isEqual:requestIdentifier]) return;
+        self.trscSlidingSyncLongPollInFlight = NO;
+        [self.trscNetWatch syncRequestDidFinishWithResponse:YES];
+        if (syncBaseURL) [self.trscChannelsDelegate session:self trscChannelsSyncRequestToBaseURL:syncBaseURL didCompleteWithError:nil];
+        // TRSC channels fast path: only the extension moved. Matrix has nothing to convert, handle
+        // or persist (FR-APP-SYN-01), so the loop goes straight on.
+        BOOL fastPath = [self handleTrscChannelsInSlidingSyncResponse:response requestedChannels:requestedChannels requestedPosition:requestedPosition];
+        self.trscLastAnswerWasFastPath = fastPath;
+        if (fastPath)
+        {
+            [self continueSlidingSyncAfterResponseWithRequestIdentifier:requestIdentifier success:success failure:failure setPresence:setPresence];
+            return;
+        }
         os_log_t log = os_log_create("org.matrix.sdk", "SlidingSyncStartup");
         os_signpost_event_emit(log, OS_SIGNPOST_ID_EXCLUSIVE, "first_response_received");
         MXLogDebug(@"[MXSession][SlidingSync] response received in %.0fms at pos %@", [NSDate.date timeIntervalSinceDate:startedAt] * 1000, response.position);
@@ -2150,6 +2566,11 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
                             [self.slidingSyncSubscriptionFailures removeObjectForKey:roomId];
                         }
                     }
+                    if (requestedNextRoomIds.count) [self.trscNextRequestRoomIds minusSet:requestedNextRoomIds];
+                    NSString *stagedToDevicePosition = response.extensions[@"to_device"][@"next_batch"];
+                    [self stageSlidingSyncStateInStoreWithPosition:response.position
+                                                      connectionId:request[@"conn_id"]
+                                                  toDevicePosition:stagedToDevicePosition.length ? stagedToDevicePosition : self.slidingSyncToDevicePosition];
                 } storeCompletion:^{
                     if (!self->eventStreamRequest || ![self.slidingSyncRequestIdentifier isEqual:requestIdentifier]) return;
                     self.slidingSyncConnectionId = request[@"conn_id"];
@@ -2175,29 +2596,7 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
                         [self joinPendingRoomInvites];
                     }
 
-                    NSUInteger total = self.slidingSyncTotalRoomCount;
-                    if (self.slidingSyncConfiguration.backgroundHydrationEnabled && self.roomListReady && self.slidingSyncRangeEnd + 1 < total)
-                    {
-                        NSUInteger expandedEnd = MAX(self.slidingSyncConfiguration.expandedWindowSize, 1) - 1;
-                        if (self.slidingSyncRangeEnd < expandedEnd) self.slidingSyncRangeEnd = MIN(expandedEnd, total - 1);
-                        else self.slidingSyncRangeEnd = MIN(self.slidingSyncRangeEnd + MAX(self.slidingSyncConfiguration.backgroundBatchSize, 1), total - 1);
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
-                                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                            dispatch_async(dispatch_get_main_queue(), ^{
-                                if (self->eventStreamRequest && [self.slidingSyncRequestIdentifier isEqual:requestIdentifier] && self.state != MXSessionStatePaused && self.state != MXSessionStatePauseRequested)
-                                    [self serverSlidingSyncWithServerTimeout:0 success:success failure:failure setPresence:setPresence];
-                            });
-                        });
-                        return;
-                    }
-
-                    if (self.state != MXSessionStatePauseRequested && self.state != MXSessionStatePaused)
-                    {
-                        [self setState:MXSessionStateRunning];
-                        os_signpost_event_emit(log, OS_SIGNPOST_ID_EXCLUSIVE, "running");
-                        [self serverSlidingSyncWithServerTimeout:([self canRefreshSlidingSyncList] ? 0 : SERVER_TIMEOUT_MS) success:nil failure:nil setPresence:self.preferredSyncPresenceString];
-                    }
-                    if (success) success();
+                    [self continueSlidingSyncAfterResponseWithRequestIdentifier:requestIdentifier success:success failure:failure setPresence:setPresence];
                 } updateEventStreamToken:NO];
             };
 
@@ -2236,13 +2635,27 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
     } failure:^(NSError *error) {
         MXStrongifyAndReturnIfNil(self);
         if (![self.slidingSyncRequestIdentifier isEqual:requestIdentifier]) return;
+        self.trscSlidingSyncLongPollInFlight = NO;
+        self.trscLastAnswerWasFastPath = NO;
+        [self.trscNetWatch syncRequestDidFinishWithResponse:NO];
+        // TRSC channels: a failure of sync-edge goes to the delegate, which may move to another
+        // host (a node to the shared name, the shared name to the homeserver) and ask to resend now.
+        if (syncBaseURL && [self shouldReportTrscChannelsSyncFailure:error]
+            && [self.trscChannelsDelegate session:self trscChannelsSyncRequestToBaseURL:syncBaseURL didCompleteWithError:error]
+            && self->eventStreamRequest)
+        {
+            MXLogWarning(@"[MXSession][SlidingSync] sync host failed (%@); resending to the next one", error);
+            [self serverSlidingSyncWithServerTimeout:0 success:success failure:failure setPresence:setPresence];
+            return;
+        }
         if ([self isSlidingSyncUnknownPositionError:error])
         {
             MXLogWarning(@"[MXSession][SlidingSync] UnknownPos; starting a new connection without deleting summaries");
             [self resetSlidingSyncStateForUnknownPosition];
             [self serverSlidingSyncWithServerTimeout:0 success:success failure:failure setPresence:setPresence];
         }
-        else if (!self.slidingSyncDidFallback && [self shouldFallbackFromSlidingSyncError:error])
+        // An error of sync-edge says nothing about Sliding Sync on the homeserver: no fallback for it.
+        else if (!syncBaseURL && !self.slidingSyncDidFallback && [self shouldFallbackFromSlidingSyncError:error])
         {
             self.slidingSyncDidFallback = YES;
             MXLogWarning(@"[MXSession][SlidingSync] endpoint unavailable (%@); falling back to /sync", error);
@@ -2253,6 +2666,7 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
             self.roomListState = nil;
             [[NSNotificationCenter defaultCenter] postNotificationName:MXSessionSlidingSyncRoomOrderDidChangeNotification object:self];
             self.roomListReady = self.isEventStreamInitialised;
+            [self.trscChannelsDelegate trscChannelsSessionDidFallBackToLegacySync:self];
             void (^startLegacySync)(void) = ^{
                 [self serverSyncWithServerTimeout:0 success:success failure:failure clientTimeout:CLIENT_TIMEOUT_MS setPresence:setPresence];
             };
@@ -2341,15 +2755,26 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
         
         MXLogDebug(@"[MXSession] Do a server sync%@ from token: %@", _catchingUp ? @" (catching up)" : @"", streamToken);
         
+        // TRSC: a replaced request's answer is dropped; the network watch sets the client timeout of a
+        // long-poll to the server one + 15 s (its watchdog fires at + 10 s).
+        NSUInteger trscRequestNumber = ++self.trscLegacySyncRequestNumber;
+        self.trscLegacySyncCanRestart = success == nil && failure == nil;
+        MXTrscSyncNetWatch *trscNetWatch = [self trscNetWatchForRequest];
+        if (trscNetWatch && serverTimeout > 0) clientTimeout = serverTimeout + 15000;
+        [trscNetWatch syncRequestDidStartWithServerTimeout:serverTimeout];
         MXWeakify(self);
         eventStreamRequest = [matrixRestClient syncFromToken:streamToken serverTimeout:serverTimeout clientTimeout:clientTimeout setPresence:setPresence filter:self.syncFilterId success:^(MXSyncResponse *liveResponse) {
             MXStrongifyAndReturnIfNil(self);
             
             // Make sure [MXSession close] or [MXSession pause] has not been called before the server response
-            if (!self->eventStreamRequest)
+            if (!self->eventStreamRequest || trscRequestNumber != self.trscLegacySyncRequestNumber)
             {
                 return;
             }
+            // Следующий запрос запустит обработчик этого ответа. Смена сети до его завершения
+            // иначе создаст второй цикл от старого токена синхронизации.
+            self.trscLegacySyncCanRestart = NO;
+            [self.trscNetWatch syncRequestDidFinishWithResponse:YES];
             
             NSTimeInterval duration = [[NSDate date] timeIntervalSinceDate:startDate];
             MXLogDebug(@"[MXSession] Received sync response in %.0fms", duration * 1000);
@@ -2359,6 +2784,8 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
             
             dispatch_group_leave(initialSyncDispatchGroup);
         } failure:^(NSError *error) {
+            if (trscRequestNumber != self.trscLegacySyncRequestNumber) return;
+            [self.trscNetWatch syncRequestDidFinishWithResponse:NO];
             [self handleServerSyncError:error forRequestWithServerTimeout:serverTimeout success:success failure:failure];
         }];
     }
@@ -2622,10 +3049,11 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
                 [self setState:MXSessionStateSyncError];
 
                 // Retry later
+                NSUInteger trscGeneration = self.trscSyncRestartGeneration;
                 dispatch_time_t delayTime = dispatch_time(DISPATCH_TIME_NOW, RETRY_SYNC_AFTER_MXERROR_MS * NSEC_PER_MSEC);
                 dispatch_after(delayTime, dispatch_get_main_queue(), ^(void) {
 
-                    if (self->eventStreamRequest)
+                    if (self->eventStreamRequest && trscGeneration == self.trscSyncRestartGeneration)
                     {
                         MXLogDebug(@"[MXSession] Retry resuming events stream after error %@", mxError.errcode);
                         [self serverSyncWithServerTimeout:0 success:success failure:failure clientTimeout:CLIENT_TIMEOUT_MS setPresence:self.preferredSyncPresenceString];
@@ -2647,10 +3075,11 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
                     // Relaunch the request in a random near futur.
                     // Random time it used to avoid all Matrix clients to retry all in the same time
                     // if there is server side issue like server restart
+                    NSUInteger trscGeneration = self.trscSyncRestartGeneration;
                     dispatch_time_t delayTime = dispatch_time(DISPATCH_TIME_NOW, [MXHTTPClient timeForRetry:self->eventStreamRequest] * NSEC_PER_MSEC);
                     dispatch_after(delayTime, dispatch_get_main_queue(), ^(void) {
 
-                        if (self->eventStreamRequest)
+                        if (self->eventStreamRequest && trscGeneration == self.trscSyncRestartGeneration)
                         {
                             MXLogDebug(@"[MXSession] Retry resuming events stream");
                             [self setState:MXSessionStateSyncInProgress];
@@ -2661,9 +3090,16 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
                 else
                 {
                     // The device is not connected to the internet, wait for the connection to be up again before retrying
+                    NSUInteger trscGeneration = self.trscSyncRestartGeneration;
                     __block __weak id reachabilityObserver =
                     [[NSNotificationCenter defaultCenter] addObserverForName:AFNetworkingReachabilityDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
 
+                        // TRSC: the network watch restarted the sync already; this wait is over.
+                        if (trscGeneration != self.trscSyncRestartGeneration)
+                        {
+                            [[NSNotificationCenter defaultCenter] removeObserver:reachabilityObserver];
+                            return;
+                        }
                         if (networkReachabilityManager.isReachable && self->eventStreamRequest)
                         {
                             [[NSNotificationCenter defaultCenter] removeObserver:reachabilityObserver];
@@ -5723,6 +6159,12 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
 
         [self.store storeHomeserverWellknown:wellKnown];
 
+        id<MXTrscChannelsSyncDelegate> channelsDelegate = self.trscChannelsDelegate;
+        if ([channelsDelegate respondsToSelector:@selector(trscChannelsSessionDidRefreshHomeserverWellknown:)])
+        {
+            [channelsDelegate trscChannelsSessionDidRefreshHomeserverWellknown:self];
+        }
+
         if (success)
         {
             success(wellKnown);
@@ -5797,6 +6239,9 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
         if (matrixVersions)
         {
             [self.store storeSupportedMatrixVersions:matrixVersions];
+            [[NSNotificationCenter defaultCenter] postNotificationName:kMXSessionDidRefreshVersionsNotification
+                                                                object:self
+                                                              userInfo:@{@"versions": matrixVersions}];
         }
 
         if (success)
@@ -5964,7 +6409,7 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
                 MXEvent *event = eventsToDecrypt[index];
                 MXEventDecryptionResult *result = results[index];
                 
-                [event setClearData:result];
+                [self applyDecryptionResult:result toEvent:event];
                 
                 if (result.error)
                 {
@@ -5993,11 +6438,42 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
     }
 }
 
+- (void)applyDecryptionResult:(MXEventDecryptionResult *)result toEvent:(MXEvent *)event
+{
+    BOOL hadClear = event.clearEvent != nil;
+    BOOL retry = event.decryptionError != nil;
+    [event setClearData:result];
+    if ((retry || !hadClear) && event.clearEvent && event.roomId.length)
+    {
+        BOOL persisted = NO;
+        if ([self.store conformsToProtocol:@protocol(MXTimelineStore)]
+            && (retry || (event.eventId.length && [self.store eventExistsWithEventId:event.eventId inRoom:event.roomId])))
+        {
+            // После перезапуска SQLite нерасшифрованная строка открывается с `decryptionError == nil`.
+            // Сохраняем расшифровку в базу и для такого события, если оно уже лежит в хранилище.
+            [self.store replaceEvent:event inRoom:event.roomId];
+            persisted = YES;
+        }
+        if (retry || persisted)
+        {
+            [self.aggregations handleDecryptedEvent:event];
+            if (!retry)
+            {
+                [self refreshSummaryForDecryptedEvent:event];
+            }
+        }
+    }
+}
+
 // Called when an event finally got decrypted after a late room key reception
 - (void)onDidDecryptEvent:(NSNotification *)notification
 {
     MXEvent *event = notification.object;
+    [self refreshSummaryForDecryptedEvent:event];
+}
 
+- (void)refreshSummaryForDecryptedEvent:(MXEvent *)event
+{
     // Check if this event can interest the room summary
     MXRoomSummary *summary = [self roomSummaryWithRoomId:event.roomId];
     if (summary)

@@ -233,10 +233,9 @@
         MXSession *aliceSession = [[MXSession alloc] initWithMatrixRestClient:aliceRestClient];
         [matrixSDKTestsData retain:aliceSession];
         
-        [aliceSession start:^{
-
-            // Change alice name
-            [aliceSession.myUser setDisplayName:@"AALLIICCEE" success:^{
+        // Задаём имя до первой синхронизации, чтобы в комнату сразу пришёл нужный профиль.
+        [aliceRestClient setDisplayName:@"AALLIICCEE" success:^{
+            [aliceSession start:^{
 
                 NSString *messageFromBob = @"Aalliiccee: where are you?";
 
@@ -345,10 +344,9 @@
         MXSession *aliceSession = [[MXSession alloc] initWithMatrixRestClient:aliceRestClient];
         [matrixSDKTestsData retain:aliceSession];
         
-        [aliceSession start:^{
-
-            // Change alice name
-            [aliceSession.myUser setDisplayName:@"AALLIICCEE" success:^{
+        // Задаём имя до первой синхронизации, чтобы в комнату сразу пришёл нужный профиль.
+        [aliceRestClient setDisplayName:@"AALLIICCEE" success:^{
+            [aliceSession start:^{
 
                 NSString *messageFromBob = @"Aalliiccee: where are you?";
 

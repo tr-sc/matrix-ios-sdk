@@ -68,17 +68,23 @@ public class MXRoomSummaryMO: NSManagedObject {
     @NSManaged public var s_userIdsSharingLiveBeacon: String?
     
     @discardableResult
-    internal static func insert(roomSummary summary: MXRoomSummaryProtocol,
-                                into moc: NSManagedObjectContext) -> MXRoomSummaryMO {
+    internal static func insert(
+        roomSummary summary: MXRoomSummaryProtocol,
+        others: [String: NSCoding]?,
+        into moc: NSManagedObjectContext
+    ) -> MXRoomSummaryMO {
         let model = MXRoomSummaryMO(context: moc)
         
-        model.update(withRoomSummary: summary, in: moc)
+        model.update(withRoomSummary: summary, others: others, in: moc)
         
         return model
     }
     
-    internal func update(withRoomSummary summary: MXRoomSummaryProtocol,
-                         in moc: NSManagedObjectContext) {
+    internal func update(
+        withRoomSummary summary: MXRoomSummaryProtocol,
+        others: [String: NSCoding]?,
+        in moc: NSManagedObjectContext
+    ) {
         s_identifier = summary.roomId
         s_typeString = summary.roomTypeString
         s_typeInt = Int16(summary.roomType.rawValue)
@@ -92,7 +98,7 @@ public class MXRoomSummaryMO: NSManagedObject {
         s_membershipInt = Int16(summary.membership.rawValue)
         s_membershipTransitionStateInt = Int16(summary.membershipTransitionState.rawValue)
         s_isConferenceUserRoom = summary.isConferenceUserRoom
-        if let others = summary.others {
+        if let others {
             s_others = NSKeyedArchiver.archivedData(withRootObject: others)
         } else {
             s_others = nil

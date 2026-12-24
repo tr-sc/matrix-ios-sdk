@@ -78,6 +78,11 @@ static NSString *const kLegacyReachedEndArchiveBase64 = @"YnBsaXN0MDDUAQIDBAUGBw
     return [self.values[key] integerValue];
 }
 
+- (int64_t)decodeInt64ForKey:(NSString *)key
+{
+    return [self.values[key] longLongValue];
+}
+
 - (void)encodeObject:(id)object forKey:(NSString *)key
 {
     if (object)
@@ -92,6 +97,11 @@ static NSString *const kLegacyReachedEndArchiveBase64 = @"YnBsaXN0MDDUAQIDBAUGBw
 }
 
 - (void)encodeInteger:(NSInteger)value forKey:(NSString *)key
+{
+    self.values[key] = @(value);
+}
+
+- (void)encodeInt64:(int64_t)value forKey:(NSString *)key
 {
     self.values[key] = @(value);
 }
@@ -124,12 +134,14 @@ static NSString *const kLegacyReachedEndArchiveBase64 = @"YnBsaXN0MDDUAQIDBAUGBw
     {
         MXFileRoomStore *source = [MXFileRoomStore new];
         source.backwardPaginationState = (MXRoomBackwardPaginationState)stateValue.unsignedIntegerValue;
+        source.historyContextRetentionTimestamp = 1700000000000ULL;
 
         MXRoomStoreTestCoder *coder = [MXRoomStoreTestCoder new];
         [source encodeWithCoder:coder];
 
         MXFileRoomStore *decoded = [[MXFileRoomStore alloc] initWithCoder:coder];
         XCTAssertEqual(decoded.backwardPaginationState, stateValue.unsignedIntegerValue);
+        XCTAssertEqual(decoded.historyContextRetentionTimestamp, source.historyContextRetentionTimestamp);
     }
 }
 
@@ -144,6 +156,7 @@ static NSString *const kLegacyReachedEndArchiveBase64 = @"YnBsaXN0MDDUAQIDBAUGBw
 
     XCTAssertEqual(store.backwardPaginationState, MXRoomBackwardPaginationStateUnknown);
     XCTAssertEqualObjects(store.paginationToken, @"legacy-token");
+    XCTAssertEqual(store.historyContextRetentionTimestamp, 0);
 }
 
 - (void)testLegacyArchiveFromPreTriStateSDKMigratesAndReencodesNewState

@@ -42,6 +42,8 @@ public enum MXBackgroundSyncServiceError: Error {
         /// No key backup lookup starts later than this after `event(withEventId:)` was called: a
         /// notification extension has about 30 s per push and still has to build the notification.
         static let keyBackupLookupBudget: TimeInterval = 14
+        /// The account data request of `accountDataContent(ofType:completion:)`: short, the push still has to be built.
+        static let accountDataRequestTimeout: TimeInterval = 3
     }
     
     private let processingQueue: DispatchQueue
@@ -64,6 +66,10 @@ public enum MXBackgroundSyncServiceError: Error {
     /// Megolm sessions (`roomId|sessionId`) the key backup lookups already gave up on. The next pushes of
     /// a burst wait in `asyncTaskQueue` behind the first one, so they look the session up once, without retries.
     private var keyBackupMisses: Set<String> = []
+    
+    /// User account data contents last fetched from the server in this process, by event type. Read and written on
+    /// `processingQueue`. A cold process falls back to `MXSyncResponseStore.fetchedAccountData`.
+    private var fetchedAccountDataContents: [String: [String: Any]] = [:]
     
     /// See MXSyncResponseStoreManager.syncResponseCacheSizeLimit
     public var syncResponseCacheSizeLimit: Int {
@@ -99,7 +105,7 @@ public enum MXBackgroundSyncServiceError: Error {
         restClient.completionQueue = processingQueue
         self.restClient = restClient
         
-        store = MXBackgroundStore(withCredentials: credentials)
+        store = MXBackgroundSyncService.makeStore(credentials: credentials)
         
         MXLog.debug("[MXBackgroundSyncService] init: constructing crypto")
         crypto = MXBackgroundCryptoV2(credentials: credentials, restClient: restClient)
@@ -110,6 +116,42 @@ public enum MXBackgroundSyncServiceError: Error {
         syncPushRuleManagerWithAccountData()
     }
     
+    /// Стор NSE. Если у аккаунта есть база `MXSQLiteStore` (стор сессии приложения — SQLite, iP9), NSE читает её
+    /// же (тот же ключ из общего Keychain, файл в app group) и кладёт туда события пушей; иначе — старый путь по
+    /// файлам MXFileStore.
+    static func makeStore(credentials: MXCredentials) -> MXStore {
+        if let userId = credentials.userId, MXSQLiteStore.hasDatabase(forUserId: userId, rootDirectory: nil) {
+            let keyProvider = MXSQLiteKeychainKeyProvider(accessGroup: MXSQLiteStore.keychainAccessGroup)
+            let store = MXSQLiteStore(forExtensionWithKeyProvider: keyProvider, rootDirectory: nil)
+            do {
+                try store.openSynchronously(with: credentials)
+                MXLog.debug("[MXBackgroundSyncService] makeStore: MXSQLiteStore")
+                return store
+            } catch {
+                MXLog.warning("[MXBackgroundSyncService] makeStore: MXSQLiteStore did not open, using MXFileStore files", context: error)
+            }
+        }
+        return MXBackgroundStore(withCredentials: credentials)
+    }
+
+    /// Событие пуша — в ленту SQLite-базы одной строкой между дырами (dP11): чат, открытый из пуша, показывает его
+    /// без сети, а синк потом заменит строку на месте. Без SQLite-базы, без `trsc.count` или для незнакомой
+    /// комнаты — ничего не делает. Звать с `processingQueue` или из NSE после получения события.
+    @discardableResult
+    public func storePushEvent(_ event: MXEvent, inRoom roomId: String) -> Bool {
+        guard let sqliteStore = store as? MXSQLiteStore, event.hasTrscOrder else {
+            return false
+        }
+        do {
+            try sqliteStore.insertPushEvent(event, inRoom: roomId)
+            MXLog.debug("[MXBackgroundSyncService] storePushEvent: stored \(String(describing: event.eventId))")
+            return true
+        } catch {
+            MXLog.debug("[MXBackgroundSyncService] storePushEvent: skipped \(String(describing: event.eventId)): \(error.localizedDescription)")
+            return false
+        }
+    }
+
     /// Fetch event with given event and room identifiers. It performs a sync if the event not found in session store,
     /// and falls back to the /event API when there is nothing to sync from (the main application uses Sliding Sync,
     /// which never stores a /sync token).
@@ -241,6 +283,87 @@ public enum MXBackgroundSyncServiceError: Error {
                 completion(.success(accountData))
             }
         }
+    }
+    
+    /// Fetch the content of the user account data event of the given type from the homeserver.
+    ///
+    /// The main application runs Sliding Sync, so this service never syncs the account data, and the MXSession store
+    /// snapshot it loaded once at init goes stale in a warm extension. One `GET /account_data/{type}` per call, within
+    /// `Constants.accountDataRequestTimeout`, gives the current value. It is kept in memory and in
+    /// `MXSyncResponseStore.fetchedAccountData` (not in its `accountData`, which feeds the push rules), and stands in
+    /// when the request fails or runs out of time. An account without such event gets nil.
+    /// - Parameters:
+    ///   - type: The account data event type.
+    ///   - completion: Called once, in main thread, with the event content, or nil when the server has no event of
+    ///     this type, or the request failed and the cache has none either.
+    public func accountDataContent(ofType type: String, completion: @escaping ([String: Any]?) -> Void) {
+        processingQueue.async {
+            // Every callback below runs on `processingQueue` (the rest client's completion queue), so `isFinished`
+            // needs no lock.
+            var isFinished = false
+            var operation: MXHTTPOperation?
+            let finish: ([String: Any]?, String) -> Void = { content, source in
+                guard !isFinished else { return }
+                isFinished = true
+                MXLog.debug("[MXBackgroundSyncService] accountDataContent: \(type) from \(source), found: \(content != nil)")
+                Queues.dispatchQueue.async {
+                    completion(content)
+                }
+            }
+            
+            let timeout: TimeInterval = Constants.accountDataRequestTimeout
+            operation = self.restClient.accountData(ofType: type, timeout: timeout, success: { content in
+                guard !isFinished else { return }
+                let fresh: [String: Any]? = content as? [String: Any]
+                self.cacheAccountDataContent(fresh, ofType: type)
+                finish(fresh, "server")
+            }, failure: { error in
+                guard !isFinished else { return }
+                if let nsError = error as NSError?, let mxError = MXError(nsError: nsError), mxError.errcode == kMXErrCodeStringNotFound {
+                    // The server has no event of this type: whatever the cache holds is gone.
+                    self.cacheAccountDataContent(nil, ofType: type)
+                    finish(nil, "server (none)")
+                    return
+                }
+                finish(self.cachedAccountDataContent(ofType: type), "cache, request failed")
+            })
+            // No retries: the extension has a few seconds for the whole push.
+            operation?.maxNumberOfTries = 1
+            
+            self.processingQueue.asyncAfter(deadline: .now() + timeout) {
+                guard !isFinished else { return }
+                operation?.cancel()
+                finish(self.cachedAccountDataContent(ofType: type), "cache, request timed out")
+            }
+        }
+    }
+    
+    /// The content of the user account data event of the given type last fetched from the server: from this process,
+    /// else from the sync response store. Call on `processingQueue`.
+    private func cachedAccountDataContent(ofType type: String) -> [String: Any]? {
+        if let content = fetchedAccountDataContents[type] {
+            return content
+        }
+        let stored: [String: Any]? = syncResponseStoreManager.syncResponseStore.fetchedAccountData
+        guard let content = stored?[type] as? [String: Any] else {
+            return nil
+        }
+        fetchedAccountDataContents[type] = content
+        return content
+    }
+    
+    /// Keep the content fetched from the server, or drop the type when the server has none. Call on `processingQueue`.
+    private func cacheAccountDataContent(_ content: [String: Any]?, ofType type: String) {
+        fetchedAccountDataContents[type] = content
+        let store: MXSyncResponseStore = syncResponseStoreManager.syncResponseStore
+        var stored: [String: Any] = store.fetchedAccountData ?? [:]
+        if let content = content {
+            stored[type] = content
+        } else {
+            guard stored[type] != nil else { return }
+            stored.removeValue(forKey: type)
+        }
+        store.fetchedAccountData = stored
     }
     
     public func readMarkerEvent(forRoomId roomId: String, completion: @escaping (MXResponse<MXEvent>) -> Void) {
@@ -392,7 +515,10 @@ public enum MXBackgroundSyncServiceError: Error {
                             
                             //  cache this event
                             self.cachedEvents[eventId] = event
-                            
+
+                            // TRSC dP11: /event отдаёт `trsc.count` — событие встаёт в ленту базы до синка.
+                            self.storePushEvent(event, inRoom: roomId)
+
                             //  handle encryption for this event
                             handleEncryption(forEvent: event)
                             
@@ -423,18 +549,18 @@ public enum MXBackgroundSyncServiceError: Error {
             }
             let lookup = await self.crypto.importRoomKeyFromBackup(for: event)
             if lookup == .imported, self.decryptIfPossible(event) {
-                MXLog.debug("[MXBackgroundSyncService] decryptUsingKeyBackup: Decrypted \(event.eventId ?? "") with a key from the key backup, attempt \(attempt)")
+                MXLog.debug("[MXBackgroundSyncService] decryptUsingKeyBackup: Decrypted \(String(describing: event.eventId)) with a key from the key backup, attempt \(attempt)")
                 completion(true)
                 return
             }
             //  no backup key, a replaced backup: waiting would only hold up the pushes queued behind this one
             guard lookup == .notYetAvailable else {
-                MXLog.debug("[MXBackgroundSyncService] decryptUsingKeyBackup: The key backup cannot decrypt \(event.eventId ?? ""), not retrying")
+                MXLog.debug("[MXBackgroundSyncService] decryptUsingKeyBackup: The key backup cannot decrypt \(String(describing: event.eventId)), not retrying")
                 completion(false)
                 return
             }
             if let missKey = MXBackgroundSyncService.keyBackupMissKey(for: event), self.keyBackupMisses.contains(missKey) {
-                MXLog.debug("[MXBackgroundSyncService] decryptUsingKeyBackup: An earlier push already waited for the session of \(event.eventId ?? ""), not retrying")
+                MXLog.debug("[MXBackgroundSyncService] decryptUsingKeyBackup: An earlier push already waited for the session of \(String(describing: event.eventId)), not retrying")
                 completion(false)
                 return
             }
@@ -570,6 +696,12 @@ public enum MXBackgroundSyncServiceError: Error {
     }
     
     private func updateBackgroundServiceStoresIfNeeded() {
+        if store is MXSQLiteStore {
+            // База общая с приложением и читается живьём: пересоздавать стор незачем. NSE под Sliding Sync сам не
+            // синкает, так что сверять токены с кешем ответов синка тоже не с чем.
+            syncPushRuleManagerWithAccountData()
+            return
+        }
         var outdatedStore = false
         
         // Check self.store data is in-sync with MXSession store data
@@ -602,11 +734,23 @@ public enum MXBackgroundSyncServiceError: Error {
         syncPushRuleManagerWithAccountData()
     }
     
+    /// Feed the push rules manager with the sync response cache when it holds `m.push_rules`, else with the MXSession
+    /// store snapshot. Under Sliding Sync this service never syncs, so the cache may hold other events only.
     private func syncPushRuleManagerWithAccountData() {
-        if let accountData = syncResponseStoreManager.syncResponseStore.accountData {
+        if let accountData = syncResponseStoreManager.syncResponseStore.accountData,
+           Self.hasPushRules(accountData) {
             pushRulesManager.handleAccountData(accountData)
         } else if let accountData = store.userAccountData ?? nil {
             pushRulesManager.handleAccountData(accountData)
+        } else if let accountData = syncResponseStoreManager.syncResponseStore.accountData {
+            pushRulesManager.handleAccountData(accountData)
         }
+    }
+    
+    private static func hasPushRules(_ accountData: [String: Any]) -> Bool {
+        guard let parsed = MXAccountData(accountData: accountData) else {
+            return false
+        }
+        return parsed.accountData(forEventType: kMXAccountDataTypePushRules) != nil
     }
 }

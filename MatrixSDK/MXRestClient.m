@@ -18,6 +18,7 @@
  */
 
 #import "MXRestClient.h"
+#import "MXHTTPOperation_Private.h"
 
 #import "MXSDKOptions.h"
 #import "MXJSONModel.h"
@@ -136,6 +137,12 @@ MXAuthAction;
      HTTP client to the antivirus server.
      */
     MXHTTPClient *antivirusHttpClient;
+
+    /**
+     TRSC: HTTP clients to the hosts that serve Sliding Sync besides the home server (sync-edge),
+     by base URL. Never dropped while the rest client lives: a dropped client cancels its request.
+     */
+    NSMutableDictionary<NSString *, MXHTTPClient *> *trscSyncHttpClients;
     
     /**
      The queue to process server response.
@@ -464,6 +471,7 @@ andUnauthenticatedHandler: (MXRestClientUnauthenticatedHandler)unauthenticatedHa
     credentials = nil;
     httpClient = nil;
     antivirusHttpClient = nil;
+    trscSyncHttpClients = nil;
     
     processingQueue = nil;
     completionQueue = nil;
@@ -1239,6 +1247,38 @@ andUnauthenticatedHandler: (MXRestClientUnauthenticatedHandler)unauthenticatedHa
                                  }];
 }
 
+- (MXHTTPOperation*)accountDataOfType:(NSString*)type
+                              timeout:(NSTimeInterval)timeoutInSeconds
+                              success:(void (^)(NSDictionary *content))success
+                              failure:(void (^)(NSError *error))failure
+{
+    // One path segment each: a "/" in the type or the user id must not split it.
+    NSMutableCharacterSet *segmentAllowed = [[NSCharacterSet URLPathAllowedCharacterSet] mutableCopy];
+    [segmentAllowed removeCharactersInString:@"/"];
+    NSString *encodedType = [type stringByAddingPercentEncodingWithAllowedCharacters:segmentAllowed];
+    NSString *encodedUserId = [credentials.userId stringByAddingPercentEncodingWithAllowedCharacters:segmentAllowed];
+    NSString *path = [NSString stringWithFormat:@"%@/user/%@/account_data/%@", kMXAPIPrefixPathV3, encodedUserId, encodedType];
+
+    MXWeakify(self);
+    return [httpClient requestWithMethod:@"GET"
+                                    path:path
+                              parameters:nil
+                                 timeout:timeoutInSeconds
+                                 success:^(NSDictionary *JSONResponse) {
+                                     MXStrongifyAndReturnIfNil(self);
+                                     if (success)
+                                     {
+                                         [self dispatchSuccess:^{
+                                             success(JSONResponse);
+                                         }];
+                                     }
+                                 }
+                                 failure:^(NSError *error) {
+                                     MXStrongifyAndReturnIfNil(self);
+                                     [self dispatchFailure:error inBlock:failure];
+                                 }];
+}
+
 - (MXHTTPOperation*)deleteAccountDataWithType:(NSString*)type
                                       success:(void (^)(void))success
                                       failure:(void (^)(NSError *error))failure
@@ -1328,6 +1368,36 @@ andUnauthenticatedHandler: (MXRestClientUnauthenticatedHandler)unauthenticatedHa
     return [httpClient requestWithMethod:@"POST"
                                     path:path
                               parameters:@{}
+                                 success:^(NSDictionary *JSONResponse) {
+                                     MXStrongifyAndReturnIfNil(self);
+
+                                     if (success)
+                                     {
+                                         __block MXOpenIdToken *openIdToken;
+                                         [self dispatchProcessing:^{
+                                             MXJSONModelSetMXJSONModel(openIdToken, MXOpenIdToken, JSONResponse);
+                                         } andCompletion:^{
+                                             success(openIdToken);
+                                         }];
+                                     }
+                                 }
+                                 failure:^(NSError *error) {
+                                     MXStrongifyAndReturnIfNil(self);
+                                     [self dispatchFailure:error inBlock:failure];
+                                 }];
+}
+
+- (MXHTTPOperation *)openIdTokenForAudience:(NSString *)audience
+                                    success:(void (^)(MXOpenIdToken *))success
+                                    failure:(void (^)(NSError *))failure
+{
+    // The stable path: Tuwunel does not serve the unstable one that `openIdToken:failure:` asks on.
+    NSString *path = [NSString stringWithFormat:@"%@/user/%@/openid/request_token", kMXAPIPrefixPathV3, credentials.userId];
+
+    MXWeakify(self);
+    return [httpClient requestWithMethod:@"POST"
+                                    path:path
+                              parameters:@{@"tr.sc.audience": audience}
                                  success:^(NSDictionary *JSONResponse) {
                                      MXStrongifyAndReturnIfNil(self);
 
@@ -2930,27 +3000,82 @@ andUnauthenticatedHandler: (MXRestClientUnauthenticatedHandler)unauthenticatedHa
         parameters[@"filter"] = roomEventFilter.jsonString;
     }
 
+    if (!MXSDKOptions.sharedInstance.preserveHistoryOnSlidingSyncGaps)
+    {
+        // Flag off: the stock request, cancel semantics and queues, without processing leases.
+        MXWeakify(self);
+        return [httpClient requestWithMethod:@"GET"
+                                        path:path
+                                  parameters:parameters
+                                     success:^(NSDictionary *JSONResponse) {
+                                         MXStrongifyAndReturnIfNil(self);
+
+                                         if (success)
+                                         {
+                                             __block MXPaginationResponse *paginatedResponse;
+                                             [self dispatchProcessing:^{
+                                                 MXJSONModelSetMXJSONModel(paginatedResponse, MXPaginationResponse, JSONResponse);
+                                             } andCompletion:^{
+                                                 success(paginatedResponse);
+                                             }];
+                                         }
+                                     }
+                                     failure:^(NSError *error) {
+                                         MXStrongifyAndReturnIfNil(self);
+                                         [self dispatchFailure:error inBlock:failure];
+                                     }];
+    }
+
     MXWeakify(self);
-    return [httpClient requestWithMethod:@"GET"
+    __block MXHTTPOperation *operation;
+    __block dispatch_block_t pendingDelivery;
+    NSObject *bindingLock = [NSObject new];
+    // Ошибки предварительной проверки могут прийти синхронно до возврата дескриптора
+    // из requestWithMethod. Не ставим работу SDK в очередь, пока дескриптор не сможет владеть своей арендой обработки.
+    void (^deliverWhenBound)(dispatch_block_t) = ^(dispatch_block_t delivery) {
+        @synchronized (bindingLock)
+        {
+            if (!operation) { pendingDelivery = [delivery copy]; return; }
+        }
+        delivery();
+    };
+    MXHTTPOperation *request = [httpClient requestWithMethod:@"GET"
                                     path:path
                               parameters:parameters
                                  success:^(NSDictionary *JSONResponse) {
-                                     MXStrongifyAndReturnIfNil(self);
+                                     deliverWhenBound(^{
+                                         MXStrongifyAndReturnIfNil(self);
 
-                                     if (success)
-                                     {
-                                         __block MXPaginationResponse *paginatedResponse;
-                                         [self dispatchProcessing:^{
-                                             MXJSONModelSetMXJSONModel(paginatedResponse, MXPaginationResponse, JSONResponse);
-                                         } andCompletion:^{
-                                             success(paginatedResponse);
-                                         }];
-                                     }
+                                         if (success)
+                                         {
+                                             __block MXPaginationResponse *paginatedResponse;
+                                             [self dispatchHistoryProcessing:^{
+                                                 MXJSONModelSetMXJSONModel(paginatedResponse, MXPaginationResponse, JSONResponse);
+                                             } andCompletion:^{
+                                                 if (operation.isCancelled)
+                                                 {
+                                                     if (failure) failure([NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil]);
+                                                 }
+                                                 else success(paginatedResponse);
+                                             } operation:operation];
+                                         }
+                                     });
                                  }
                                  failure:^(NSError *error) {
-                                     MXStrongifyAndReturnIfNil(self);
-                                     [self dispatchFailure:error inBlock:failure];
+                                     deliverWhenBound(^{
+                                         MXStrongifyAndReturnIfNil(self);
+                                         [self dispatchHistoryProcessing:nil andCompletion:^{ if (failure) failure(error); } operation:operation];
+                                     });
                                  }];
+    dispatch_block_t delivery;
+    @synchronized (bindingLock)
+    {
+        operation = request;
+        delivery = pendingDelivery;
+        pendingDelivery = nil;
+    }
+    if (delivery) delivery();
+    return operation;
 }
 
 - (MXHTTPOperation*)membersOfRoom:(NSString*)roomId
@@ -3334,27 +3459,82 @@ andUnauthenticatedHandler: (MXRestClientUnauthenticatedHandler)unauthenticatedHa
         parameters[@"filter"] = filter.jsonString;
     }
 
+    if (!MXSDKOptions.sharedInstance.preserveHistoryOnSlidingSyncGaps)
+    {
+        // Flag off: the stock request, cancel semantics and queues, without processing leases.
+        MXWeakify(self);
+        return [httpClient requestWithMethod:@"GET"
+                                        path:path
+                                  parameters:parameters
+                                     success:^(NSDictionary *JSONResponse) {
+                                         MXStrongifyAndReturnIfNil(self);
+
+                                         if (success)
+                                         {
+                                             __block MXEventContext *eventContext;
+                                             [self dispatchProcessing:^{
+                                                 MXJSONModelSetMXJSONModel(eventContext, MXEventContext, JSONResponse);
+                                             } andCompletion:^{
+                                                 success(eventContext);
+                                             }];
+                                         }
+                                     }
+                                     failure:^(NSError *error) {
+                                         MXStrongifyAndReturnIfNil(self);
+                                         [self dispatchFailure:error inBlock:failure];
+                                     }];
+    }
+
     MXWeakify(self);
-    return [httpClient requestWithMethod:@"GET"
+    __block MXHTTPOperation *operation;
+    __block dispatch_block_t pendingDelivery;
+    NSObject *bindingLock = [NSObject new];
+    // Ошибки предварительной проверки могут прийти синхронно до возврата дескриптора
+    // из requestWithMethod. Не ставим работу SDK в очередь, пока дескриптор не сможет владеть своей арендой обработки.
+    void (^deliverWhenBound)(dispatch_block_t) = ^(dispatch_block_t delivery) {
+        @synchronized (bindingLock)
+        {
+            if (!operation) { pendingDelivery = [delivery copy]; return; }
+        }
+        delivery();
+    };
+    MXHTTPOperation *request = [httpClient requestWithMethod:@"GET"
                                     path:path
                               parameters:parameters
                                  success:^(NSDictionary *JSONResponse) {
-                                     MXStrongifyAndReturnIfNil(self);
+                                     deliverWhenBound(^{
+                                         MXStrongifyAndReturnIfNil(self);
 
-                                     if (success)
-                                     {
-                                         __block MXEventContext *eventContext;
-                                         [self dispatchProcessing:^{
-                                             MXJSONModelSetMXJSONModel(eventContext, MXEventContext, JSONResponse);
-                                         } andCompletion:^{
-                                             success(eventContext);
-                                         }];
-                                     }
+                                         if (success)
+                                         {
+                                             __block MXEventContext *eventContext;
+                                             [self dispatchHistoryProcessing:^{
+                                                 MXJSONModelSetMXJSONModel(eventContext, MXEventContext, JSONResponse);
+                                             } andCompletion:^{
+                                                 if (operation.isCancelled)
+                                                 {
+                                                     if (failure) failure([NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil]);
+                                                 }
+                                                 else success(eventContext);
+                                             } operation:operation];
+                                         }
+                                     });
                                  }
                                  failure:^(NSError *error) {
-                                     MXStrongifyAndReturnIfNil(self);
-                                     [self dispatchFailure:error inBlock:failure];
+                                     deliverWhenBound(^{
+                                         MXStrongifyAndReturnIfNil(self);
+                                         [self dispatchHistoryProcessing:nil andCompletion:^{ if (failure) failure(error); } operation:operation];
+                                     });
                                  }];
+    dispatch_block_t delivery;
+    @synchronized (bindingLock)
+    {
+        operation = request;
+        delivery = pendingDelivery;
+        pendingDelivery = nil;
+    }
+    if (delivery) delivery();
+    return operation;
 }
 
 - (MXHTTPOperation*)setRoomRelatedGroups:(NSString *)roomId
@@ -4138,6 +4318,53 @@ andUnauthenticatedHandler: (MXRestClientUnauthenticatedHandler)unauthenticatedHa
                                     success:(void (^)(MXSlidingSyncResponse *))success
                                     failure:(void (^)(NSError *))failure
 {
+    return [self slidingSyncWithRequest:request baseURL:nil success:success failure:failure];
+}
+
+- (MXHTTPClient *)trscSyncHTTPClientForBaseURL:(NSString *)baseURL
+{
+    MXHTTPClient *client = trscSyncHttpClients[baseURL];
+    if (client || !httpClient) return client;
+
+    // No block for unrecognized certificates: sync-edge has a public certificate, and a
+    // certificate the user once allowed for the home server must not open another host.
+    client = [[MXHTTPClient alloc] initWithBaseURL:baseURL authenticated:YES andOnUnrecognizedCertificateBlock:nil];
+    client.tokenValidationResponseHandler = httpClient.tokenValidationResponseHandler;
+    client.tokenProviderHandler = httpClient.tokenProviderHandler;
+    if (!trscSyncHttpClients) trscSyncHttpClients = [NSMutableDictionary dictionary];
+    trscSyncHttpClients[baseURL] = client;
+    return client;
+}
+
+- (void)trscPrewarmConnectionToBaseURL:(NSString *)baseURL
+{
+    MXHTTPClient *client = baseURL.length ? [self trscSyncHTTPClientForBaseURL:baseURL] : httpClient;
+    if (!client) return;
+    // The versions path is public on the home server; a host that does not serve it answers 404, which
+    // still leaves the connection open in the client's URLSession pool for the sync that follows.
+    MXHTTPOperation *operation = [client requestWithMethod:@"GET"
+                                                      path:@"_matrix/client/versions"
+                                                parameters:nil
+                                       needsAuthentication:NO
+                                                      data:nil
+                                                   headers:nil
+                                                   timeout:10
+                                            uploadProgress:nil
+                                                   success:^(NSDictionary *JSONResponse) {}
+                                                   failure:^(NSError *error) {
+        MXLogDebug(@"[MXRestClient] trscPrewarmConnection: failed with %@ %ld", error.domain, (long)error.code);
+    }];
+    // A warm-up that failed is not worth a retry: the sync itself goes through the usual ones.
+    operation.maxNumberOfTries = 1;
+    operation.maxTotalAttempts = @1;
+}
+
+- (MXHTTPOperation *)slidingSyncWithRequest:(NSDictionary<NSString *,id> *)request
+                                    baseURL:(NSString *)baseURL
+                                    success:(void (^)(MXSlidingSyncResponse *))success
+                                    failure:(void (^)(NSError *))failure
+{
+    MXHTTPClient *client = baseURL.length ? [self trscSyncHTTPClientForBaseURL:baseURL] : httpClient;
     NSMutableDictionary *body = request.mutableCopy;
     NSMutableArray<NSString *> *query = [NSMutableArray array];
     NSString *position = body[@"pos"];
@@ -4150,11 +4377,20 @@ andUnauthenticatedHandler: (MXRestClientUnauthenticatedHandler)unauthenticatedHa
     NSString *path = @"_matrix/client/unstable/org.matrix.simplified_msc3575/sync";
     if (query.count) path = [path stringByAppendingFormat:@"?%@", [query componentsJoinedByString:@"&"]];
 
+    // TRSC: with the sync network watch on, a long-poll times out at its server timeout + 15 s rather than at
+    // the session default of 60 s; the session's watchdog restarts it at + 10 s already.
+    NSTimeInterval timeoutInSeconds = -1;
+    if (MXSDKOptions.sharedInstance.trscSyncNetWatchEnabled && timeout.unsignedIntegerValue > 0)
+    {
+        timeoutInSeconds = timeout.unsignedIntegerValue / 1000.0 + 15;
+    }
+
     MXWeakify(self);
-    return [httpClient requestWithMethod:@"POST"
-                                    path:path
-                              parameters:body
-                                 success:^(NSDictionary *JSONResponse) {
+    MXHTTPOperation *operation = [client requestWithMethod:@"POST"
+                                                      path:path
+                                                parameters:body
+                                                   timeout:timeoutInSeconds
+                                                   success:^(NSDictionary *JSONResponse) {
         MXStrongifyAndReturnIfNil(self);
         if (!success) return;
         __block MXSlidingSyncResponse *response;
@@ -4167,6 +4403,17 @@ andUnauthenticatedHandler: (MXRestClientUnauthenticatedHandler)unauthenticatedHa
         MXStrongifyAndReturnIfNil(self);
         [self dispatchFailure:error inBlock:failure];
     }];
+    // A host other than the home server answers its failure after one retry rather than after
+    // minutes of them: the session moves to another host instead (`MXTrscChannelsSyncDelegate`).
+    // The total bounds the rate-limit and token-refresh retries too: a draining sync-edge node
+    // answers 503 M_LIMIT_EXCEEDED, and the move must not wait 20 s of those. While the network is
+    // down the client still waits for it, as for the home server.
+    if (client != httpClient)
+    {
+        operation.maxNumberOfTries = 2;
+        operation.maxTotalAttempts = @2;
+    }
+    return operation;
 }
 
 - (MXHTTPOperation *)syncFromToken:(NSString*)token
@@ -6188,6 +6435,28 @@ andUnauthenticatedHandler: (MXRestClientUnauthenticatedHandler)unauthenticatedHa
  @param processingBlock code block to run on the processing queue.
  @param completionBlock code block to run on the completion queue.
  */
+// Владение обработкой истории сохраняется при преобразовании моделей и доставке. Передачи
+// между двумя очередями должны перекрываться: получаем следующую аренду обработки до освобождения текущей.
+- (void)dispatchHistoryProcessing:(dispatch_block_t)processingBlock andCompletion:(dispatch_block_t)completionBlock operation:(MXHTTPOperation *)operation
+{
+    NSParameterAssert(operation);
+    dispatch_queue_t queue = processingQueue;
+    if (!queue) return;
+    MXWeakify(self);
+    dispatch_async(queue, [operation processingBlock:^{
+        MXStrongifyAndReturnIfNil(self);
+        if (!operation.isCancelled && processingBlock) processingBlock();
+        dispatch_queue_t deliveryQueue = self->completionQueue;
+        if (deliveryQueue)
+        {
+            dispatch_async(deliveryQueue, [operation processingBlock:^{
+                // close может сделать доставку недействительной уже после постановки в очередь.
+                if (self->completionQueue && completionBlock) completionBlock();
+            }]);
+        }
+    }]);
+}
+
 - (void)dispatchProcessing:(dispatch_block_t)processingBlock andCompletion:(dispatch_block_t)completionBlock
 {
     if (processingQueue)

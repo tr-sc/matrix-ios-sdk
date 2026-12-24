@@ -108,7 +108,7 @@ public class MXHomeserverCapabilitiesService: NSObject {
         }
         
         guard let capability = capabilities.roomVersions?.roomCapabilities?[capabilityType.rawValue] else {
-            return .unsupported
+            return supportedDefaultVersion(for: feature) == nil ? .unsupported : .supported
         }
         
         let preferred = capability.preferred ?? capability.support.last
@@ -138,7 +138,7 @@ public class MXHomeserverCapabilitiesService: NSObject {
         }
         
         guard let capability = capabilities.roomVersions?.roomCapabilities?[capabilityType.rawValue] else {
-            return false
+            return supportedDefaultVersion(for: feature) == roomVersion
         }
         
         return capability.preferred == roomVersion || capability.support.contains(roomVersion)
@@ -156,6 +156,22 @@ public class MXHomeserverCapabilitiesService: NSObject {
 
         let capability = self.capabilities?.roomVersions?.roomCapabilities?[capabilityType.rawValue]
         return capability?.preferred ?? capability?.support?.last
+    }
+
+    // Synapse больше не публикует MSC3244. Для restricted достаточно известной
+    // стабильной версии по умолчанию, поэтому при создании комнаты её не переопределяем.
+    private func supportedDefaultVersion(for feature: MXRoomCapabilityType) -> String? {
+        guard feature == .restricted,
+              let versions = capabilities?.roomVersions,
+              versions.roomCapabilities?.isEmpty != false,
+              let version = versions.defaultRoomVersion,
+              ["8", "9", "10", "11", "12"].contains(version),
+              versions.supportedVersions?.contains(where: {
+                  $0.version == version && $0.statusString == MXRoomVersionStatus.stable.rawValue
+              }) == true else {
+            return nil
+        }
+        return version
     }
 }
 
