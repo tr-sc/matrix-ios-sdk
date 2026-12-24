@@ -19,6 +19,8 @@
 #import "MatrixSDKSwiftHeader.h"
 
 #import "MXSQLiteDatabase.h"
+#import "MXSQLiteCoding.h"
+#import "MXSQLitePendingBatch.h"
 #import "MXSQLiteRoomRegistry.h"
 #import "MXSQLiteSchema.h"
 #import "MXSQLiteStoreComponent.h"
@@ -833,6 +835,58 @@ NSInteger const MXSQLiteExtensionBusyTimeoutMilliseconds = 1000;
     }
     MXLogDebug(@"[MXSQLiteStore] push event stored in %.1f ms", (CFAbsoluteTimeGetCurrent() - start) * 1000);
     return YES;
+}
+
+- (BOOL)savePushDecryption:(MXEvent *)event inRoom:(NSString *)roomId
+{
+    MXSQLiteDatabase *database = self.context.database;
+    if (!database || !self.extensionMode || !event.isEncrypted || !event.clearEvent || event.isRedactedEvent
+        || ![event.roomId isEqualToString:roomId] || !event.hasTrscOrder || !event.eventId.length || !event.sender.length)
+    {
+        return NO;
+    }
+
+    MXSQLiteEventRow *row = [[MXSQLiteEventRow alloc] initWithEvent:event roomId:roomId ord:event.trscOrder sub:0 exact:YES];
+    NSData *clear = row.clearData;
+    if (!clear) return NO;
+
+    // Пуш и /event могут прийти в разном порядке. Не подменяем шифротекст или результат синка
+    // и не воскрешаем удалённое за время ожидания ключа сообщение.
+    MXSQLiteEventFlags required = MXSQLiteEventFlagEncrypted | MXSQLiteEventFlagExactOrder;
+    MXSQLiteEventFlags mask = required | MXSQLiteEventFlagRedacted;
+    __block BOOL updated = NO;
+    BOOL ok = [database writeSync:^BOOL(MXSQLiteConnection *connection, NSError **error) {
+        // Между сверкой содержимого и записью синк не должен успеть заменить строку.
+        NSArray *matches = [connection query:@"SELECT json FROM event WHERE event_id = ?1 AND sender = ?2 AND ord = ?3 "
+                                              "AND rid = (SELECT rid FROM room WHERE room_id = ?4) AND clear IS NULL "
+                                              "AND (flags & ?5) = ?6"
+                                        bind:^(MXSQLiteStatement *s) {
+            [s bindText:row.eventId at:1];
+            [s bindText:row.sender at:2];
+            [s bindInt64:row.ord at:3];
+            [s bindText:roomId at:4];
+            [s bindInt64:mask at:5];
+            [s bindInt64:required at:6];
+        } row:^id(MXSQLiteStatement *s) { return [s blobAt:0]; } error:error];
+        if (!matches) return NO;
+        NSDictionary *stored = MXSQLiteJSONObject(matches.firstObject);
+        if (![stored isKindOfClass:NSDictionary.class] || ![stored[@"content"] isEqual:event.wireContent]) return YES;
+
+        BOOL written = [connection run:@"UPDATE event SET clear = ?1, type = ?2, thread_id = ?3, rel_type = ?4, "
+                                        "relates_to = ?5, flags = flags & ~?6 WHERE event_id = ?7"
+                                   bind:^(MXSQLiteStatement *s) {
+            [s bindBlob:clear at:1];
+            [s bindText:row.type at:2];
+            [s bindText:row.threadId at:3];
+            [s bindText:row.relType at:4];
+            [s bindText:row.relatesTo at:5];
+            [s bindInt64:MXSQLiteEventFlagDecryptFailed at:6];
+            [s bindText:row.eventId at:7];
+        } error:error];
+        updated = written && connection.changes == 1;
+        return written;
+    } error:nil];
+    return ok && updated;
 }
 
 /// Сбросить накладку после неудачной записи NSE: иначе следующий `insertPushEvent:` увидит событие «уже есть».

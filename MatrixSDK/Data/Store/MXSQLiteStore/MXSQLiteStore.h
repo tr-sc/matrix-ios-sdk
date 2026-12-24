@@ -92,6 +92,11 @@ FOUNDATION_EXPORT NSInteger const MXSQLiteExtensionBusyTimeoutMilliseconds;
  */
 - (BOOL)insertPushEvent:(MXEvent *)event inRoom:(NSString *)roomId error:(NSError **)error
     NS_SWIFT_NAME(insertPushEvent(_:inRoom:));
+/// После расшифровки в NSE дополнить только существующую строку того же события.
+/// Не создаёт заново удалённые строки. Вызывать вне главной очереди.
+- (BOOL)savePushDecryption:(MXEvent *)event inRoom:(NSString *)roomId
+    NS_SWIFT_NAME(savePushDecryption(_:inRoom:));
+
 /// nil до открытия и после `close` / `deleteAllData`.
 @property (nonatomic, readonly, nullable) MXSQLiteDatabase *database;
 

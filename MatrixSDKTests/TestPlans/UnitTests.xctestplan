@@ -93,6 +93,7 @@
         "MXSQLiteSchemaTests",
         "MXSQLiteDatabaseTests",
         "MXSQLiteStoreFacadeTests",
+        "MXSQLitePushEventTests",
         "MXSASTransactionV2UnitTests",
         "MXSessionStartupProgressUnitTests",
         "MXSharedHistoryKeyManagerUnitTests",
