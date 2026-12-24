@@ -254,6 +254,21 @@ static NSMutableArray<NSString *> *sLiveProbeOrder;
 
 #pragma mark - MXStoreMetricsDelegate
 
+- (void)store:(id<MXStore>)store didResetWithReason:(NSString *)reason
+{
+    [MXTrscStoreMetrics event:@"store_reset" milliseconds:0 detail:reason];
+}
+
+- (void)store:(id<MXStore>)store didFailToOpenWithError:(NSError *)error
+{
+    BOOL transient = [error.domain isEqualToString:MXSQLiteErrorDomain] && error.code == MXSQLiteErrorTransient;
+    NSString *detail = [NSString stringWithFormat:@"reason=%@ code=%ld sqlite=%d",
+                        transient ? @"transient" : @"open_failed", (long)error.code,
+                        [error.userInfo[MXSQLiteErrorResultCodeKey] intValue]];
+    [MXTrscStoreMetrics event:@"store_open_failed" milliseconds:0 detail:detail];
+}
+
+
 - (void)store:(id<MXStore>)store didCommitInMilliseconds:(double)milliseconds events:(NSUInteger)events rooms:(NSUInteger)rooms
 {
     [sLock lock];

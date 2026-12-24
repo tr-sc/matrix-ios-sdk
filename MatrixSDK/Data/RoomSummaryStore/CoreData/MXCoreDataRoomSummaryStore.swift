@@ -97,18 +97,33 @@ public class MXCoreDataRoomSummaryStore: NSObject {
         return result
     }()
     
+    private static func folder(for userId: String) -> URL? {
+        let manager = FileManager.default
+        let root = manager.applicationGroupContainerURL() ?? manager.urls(for: .cachesDirectory, in: .userDomainMask).first
+        return root?.appendingPathComponent(Constants.folderName).appendingPathComponent(userId)
+    }
+
+    /// После закрытия старой сессии очищаем только её файлы. Открывать повреждённый кеш для этого не нужно.
+    @objc(removeClosedStoreForUserId:)
+    public static func removeClosedStore(for userId: String) {
+        guard !userId.isEmpty, let directory = folder(for: userId),
+              directory.lastPathComponent == userId, userId != ".", userId != ".." else { return }
+        let store = directory.appendingPathComponent(Constants.storeFileName)
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            do {
+                try FileManager.default.removeItem(atPath: store.path + suffix)
+            } catch CocoaError.fileNoSuchFile {
+                continue
+            } catch {
+                MXLog.warning("[MXCoreDataRoomSummaryStore] Cannot remove closed store", context: error)
+            }
+        }
+    }
+
     private lazy var storeURL: URL = {
-        guard let userId = credentials.userId else {
+        guard let userId = credentials.userId, let folderUrl = Self.folder(for: userId) else {
             fatalError("[MXCoreDataRoomSummaryStore] Credentials must provide a user identifier")
         }
-        
-        var cachePath: URL!
-        if let container = FileManager.default.applicationGroupContainerURL() {
-            cachePath = container
-        } else {
-            cachePath = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-        }
-        let folderUrl = cachePath.appendingPathComponent(Constants.folderName).appendingPathComponent(userId)
         try? FileManager.default.createDirectoryExcludedFromBackup(at: folderUrl)
         return folderUrl.appendingPathComponent(Constants.storeFileName)
     }()

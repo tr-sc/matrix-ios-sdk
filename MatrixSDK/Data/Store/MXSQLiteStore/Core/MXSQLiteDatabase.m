@@ -198,6 +198,10 @@ static NSString *MXSQLiteHandleMessage(sqlite3 *handle)
 @property (nonatomic, readonly) NSMutableDictionary<NSString *, MXSQLiteStatement *> *statements;
 @end
 
+#if DEBUG
+static int (^gMXSQLiteVersionReadFailure)(NSURL *);
+#endif
+
 @implementation MXSQLiteConnection
 
 - (instancetype)initWithHandle:(sqlite3 *)handle readOnly:(BOOL)readOnly
@@ -334,6 +338,23 @@ static NSString *MXSQLiteHandleMessage(sqlite3 *handle)
 
 - (int64_t)int64ForQuery:(NSString *)sql defaultValue:(int64_t)defaultValue error:(NSError **)error
 {
+#if DEBUG
+    if ([sql isEqualToString:@"PRAGMA user_version;"])
+    {
+        int (^failure)(NSURL *);
+        @synchronized (MXSQLiteDatabase.class)
+        {
+            failure = gMXSQLiteVersionReadFailure;
+        }
+        const char *path = failure ? sqlite3_db_filename(_handle, "main") : NULL;
+        int code = path ? failure([NSURL fileURLWithPath:@(path)]) : SQLITE_OK;
+        if (code != SQLITE_OK)
+        {
+            if (error) *error = MXSQLiteMakeError(MXSQLiteErrorStatementFailed, code, @"Injected user_version failure");
+            return defaultValue;
+        }
+    }
+#endif
     NSNumber *value = [self query:sql bind:nil row:^id(MXSQLiteStatement *statement) {
         return @([statement int64At:0]);
     } error:error].firstObject;
@@ -357,6 +378,9 @@ static NSString *MXSQLiteHandleMessage(sqlite3 *handle)
 static void *MXSQLiteWriterQueueKey = &MXSQLiteWriterQueueKey;
 static NSString *const kMXSQLiteCipherVersionQuery = @"PRAGMA cipher_version;";
 static NSString *gMXSQLiteCipherVersionQuery;
+#if DEBUG
+static int (^gMXSQLiteProbeFailure)(NSURL *);
+#endif
 
 @interface MXSQLiteDatabase ()
 {
@@ -398,6 +422,7 @@ static NSString *gMXSQLiteCipherVersionQuery;
     {
         NSURL *directory = url.URLByDeletingLastPathComponent;
         [NSFileManager.defaultManager createDirectoryAtURL:directory withIntermediateDirectories:YES attributes:nil error:nil];
+        [directory setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
     }
 
     // Ключ живёт в этом буфере только на время открытия и затирается в конце.
@@ -431,6 +456,10 @@ static NSString *gMXSQLiteCipherVersionQuery;
         }
         if (error)
         {
+            if ([openError.userInfo[MXSQLiteErrorResultCodeKey] intValue] == SQLITE_NOMEM)
+            {
+                openError = MXSQLiteMakeError(MXSQLiteErrorTransient, SQLITE_NOMEM, openError.localizedDescription);
+            }
             *error = openError;
         }
         return nil;
@@ -504,6 +533,61 @@ typedef NS_ENUM(NSInteger, MXSQLiteRole)
     return spec;
 }
 
++ (BOOL)checkCipherOnConnection:(MXSQLiteConnection *)connection error:(NSError **)error
+{
+    // Fail-closed (урок ADR-0012): MatrixSDKCrypto несёт свою копию SQLite и экспортирует те же sqlite3_*.
+    // Если линковка отдала символы ей, база молча открылась бы и писалась открытым текстом. Пустой
+    // cipher_version — признак именно этого.
+    NSString *query;
+    @synchronized (MXSQLiteDatabase.class)
+    {
+        query = gMXSQLiteCipherVersionQuery ?: kMXSQLiteCipherVersionQuery;
+    }
+    NSError *versionError;
+    NSString *cipherVersion = [connection stringForQuery:query error:&versionError];
+    if (cipherVersion.length == 0)
+    {
+        if (error)
+        {
+            *error = MXSQLiteMakeError(MXSQLiteErrorCipherUnavailable, [versionError.userInfo[MXSQLiteErrorResultCodeKey] intValue],
+                                       [NSString stringWithFormat:@"SQLCipher is not linked: sqlite3 resolves to %@", self.sqliteLibraryPath]);
+        }
+        return NO;
+    }
+    return YES;
+}
+
++ (BOOL)verifyCipherAvailability:(NSError **)error
+{
+    sqlite3 *handle = NULL;
+    int rc = sqlite3_open(":memory:", &handle);
+    if (rc != SQLITE_OK)
+    {
+        if (error) *error = MXSQLiteMakeError(rc == SQLITE_NOMEM ? MXSQLiteErrorTransient : MXSQLiteErrorOpenFailed,
+                                              rc, MXSQLiteHandleMessage(handle));
+        sqlite3_close_v2(handle);
+        return NO;
+    }
+    MXSQLiteConnection *connection = [[MXSQLiteConnection alloc] initWithHandle:handle readOnly:YES];
+    BOOL available = [self checkCipherOnConnection:connection error:error];
+    [connection closeHandle];
+    return available;
+}
+
++ (int)probeSchema:(sqlite3 *)handle url:(NSURL *)url
+{
+#if DEBUG
+    int (^failure)(NSURL *);
+    @synchronized (MXSQLiteDatabase.class)
+    {
+        failure = gMXSQLiteProbeFailure;
+    }
+    int injected = failure ? failure(url) : SQLITE_OK;
+    if (injected != SQLITE_OK) return injected;
+#endif
+    return sqlite3_exec(handle, "SELECT count(*) FROM sqlite_master;", NULL, NULL, NULL);
+}
+
 + (MXSQLiteConnection *)openConnectionAtURL:(NSURL *)url keySpec:(NSData *)keySpec role:(MXSQLiteRole)role error:(NSError **)error
 {
     BOOL readOnly = role == MXSQLiteRoleReadOnly;
@@ -524,23 +608,9 @@ typedef NS_ENUM(NSInteger, MXSQLiteRole)
     MXSQLiteConnection *connection = [[MXSQLiteConnection alloc] initWithHandle:handle readOnly:readOnly || role == MXSQLiteRoleReader];
     sqlite3_busy_timeout(handle, 5000);
 
-    // Fail-closed (урок ADR-0012): MatrixSDKCrypto несёт свою копию SQLite и экспортирует те же sqlite3_*.
-    // Если линковка отдала символы ей, база молча открылась бы и писалась открытым текстом. Пустой
-    // cipher_version — признак именно этого.
-    NSString *query;
-    @synchronized (MXSQLiteDatabase.class)
-    {
-        query = gMXSQLiteCipherVersionQuery ?: kMXSQLiteCipherVersionQuery;
-    }
-    NSString *cipherVersion = [connection stringForQuery:query error:nil];
-    if (cipherVersion.length == 0)
+    if (![self checkCipherOnConnection:connection error:error])
     {
         [connection closeHandle];
-        if (error)
-        {
-            *error = MXSQLiteMakeError(MXSQLiteErrorCipherUnavailable, SQLITE_OK,
-                                       [NSString stringWithFormat:@"SQLCipher is not linked: sqlite3 resolves to %@", self.sqliteLibraryPath]);
-        }
         return nil;
     }
 
@@ -557,22 +627,27 @@ typedef NS_ENUM(NSInteger, MXSQLiteRole)
         [connection closeHandle];
         if (error)
         {
-            *error = MXSQLiteMakeError(MXSQLiteErrorKeyRejected, rc, pragmaError.localizedDescription ?: @"PRAGMA key failed");
+            int code = rc != SQLITE_OK ? rc : [pragmaError.userInfo[MXSQLiteErrorResultCodeKey] intValue];
+            *error = MXSQLiteMakeError(MXSQLiteErrorOpenFailed, code, pragmaError.localizedDescription ?: @"PRAGMA key failed");
         }
         return nil;
     }
 
     // Ключ проверяется только чтением страницы: на пустом файле подходит любой.
-    rc = sqlite3_exec(handle, "SELECT count(*) FROM sqlite_master;", NULL, NULL, NULL);
+    rc = [self probeSchema:handle url:url];
+    if (rc == SQLITE_NOMEM && role != MXSQLiteRoleReadOnly)
+    {
+        // Один повтор вне главного потока. Нехватка памяти не доказывает повреждение базы.
+        [NSThread sleepForTimeInterval:0.02];
+        rc = [self probeSchema:handle url:url];
+    }
     if (rc != SQLITE_OK)
     {
         NSString *message = MXSQLiteHandleMessage(handle);
         [connection closeHandle];
         if (error)
         {
-            // С открытым заголовком SQLCipher на чужом ключе отвечает не только SQLITE_NOTADB: заголовок читается,
-            // а расшифровка первой страницы падает как SQLITE_NOMEM (проверено на 4.10) или SQLITE_CORRUPT.
-            BOOL keyRejected = rc == SQLITE_NOTADB || rc == SQLITE_NOMEM || rc == SQLITE_CORRUPT;
+            BOOL keyRejected = rc == SQLITE_NOTADB || rc == SQLITE_CORRUPT;
             *error = MXSQLiteMakeError(keyRejected ? MXSQLiteErrorKeyRejected : MXSQLiteErrorOpenFailed, rc, message);
         }
         return nil;
@@ -618,6 +693,24 @@ typedef NS_ENUM(NSInteger, MXSQLiteRole)
     return connection;
 }
 
+#if DEBUG
++ (void)setVersionReadFailureForTesting:(int (^)(NSURL *))failure
+{
+    @synchronized (MXSQLiteDatabase.class)
+    {
+        gMXSQLiteVersionReadFailure = [failure copy];
+    }
+}
+
++ (void)setProbeFailureForTesting:(int (^)(NSURL *))failure
+{
+    @synchronized (MXSQLiteDatabase.class)
+    {
+        gMXSQLiteProbeFailure = [failure copy];
+    }
+}
+#endif
+
 + (void)setCipherVersionQueryForTesting:(NSString *)query
 {
     @synchronized (MXSQLiteDatabase.class)
@@ -640,18 +733,19 @@ typedef NS_ENUM(NSInteger, MXSQLiteRole)
 {
     NSFileManager *fileManager = NSFileManager.defaultManager;
     NSDictionary *attributes = @{NSFileProtectionKey: NSFileProtectionCompleteUntilFirstUserAuthentication};
-    [fileManager setAttributes:attributes ofItemAtPath:url.URLByDeletingLastPathComponent.path error:nil];
+    // Каталог покрывает и новые WAL/SHM после повторного открытия.
+    NSURL *directory = url.URLByDeletingLastPathComponent;
+    [fileManager setAttributes:attributes ofItemAtPath:directory.path error:nil];
     for (NSString *suffix in @[@"", @"-wal", @"-shm"])
     {
         NSString *path = [url.path stringByAppendingString:suffix];
         if ([fileManager fileExistsAtPath:path])
         {
             [fileManager setAttributes:attributes ofItemAtPath:path error:nil];
+            NSURL *file = [NSURL fileURLWithPath:path];
+            [file setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
         }
     }
-    // Шифротекст без ключа (ключ ThisDeviceOnly) на новом устройстве бесполезен — в бэкап не кладём.
-    NSURL *resourceURL = url;
-    [resourceURL setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
 }
 
 #pragma mark Writing

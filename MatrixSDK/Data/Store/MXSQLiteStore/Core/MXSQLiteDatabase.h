@@ -29,6 +29,10 @@ typedef NS_ERROR_ENUM(MXSQLiteErrorDomain, MXSQLiteErrorCode)
     MXSQLiteErrorClosed,
     /// При откате не удалось прочитать черновики или исходящие из SQLite.
     MXSQLiteErrorRollbackRead,
+    /// Временная нехватка памяти при открытии. Файл и ключ сохраняются до следующего запуска.
+    MXSQLiteErrorTransient,
+    /// Провайдер подтвердил отсутствие ключа. Недоступность Keychain сюда не относится.
+    MXSQLiteErrorKeyMissing,
 };
 
 /// Код результата SQLite (`NSNumber`) в `userInfo` ошибок `MXSQLiteErrorStatementFailed` и `MXSQLiteErrorOpenFailed`.
@@ -185,9 +189,8 @@ typedef BOOL (^MXSQLiteWriteBody)(MXSQLiteConnection *connection, NSError **erro
 /// Удалить файл базы и `-wal`, `-shm`, `-journal`. База должна быть закрыта.
 + (void)removeFilesAtURL:(NSURL *)url;
 
-/// Только для тестов fail-closed: запрос вместо `PRAGMA cipher_version;` (nil — вернуть обычный).
-/// `SELECT ''` изображает SQLite без SQLCipher.
-+ (void)setCipherVersionQueryForTesting:(nullable NSString *)query;
+/// Проверяет наличие SQLCipher без открытия файла с потерянным ключом.
++ (BOOL)verifyCipherAvailability:(NSError **)error;
 
 /// Образ, в который разрешился `sqlite3_open_v2` при линковке MatrixSDK. Должен быть SQLCipher, а не MatrixSDKCrypto.
 @property (class, nonatomic, readonly) NSString *sqliteLibraryPath;

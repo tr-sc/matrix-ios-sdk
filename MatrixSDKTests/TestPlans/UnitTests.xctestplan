@@ -91,6 +91,8 @@
         "MXRoomKeyInfoFactoryUnitTests",
         "MXRoomStateUnitTests",
         "MXSQLiteSchemaTests",
+        "MXSQLiteDatabaseTests",
+        "MXSQLiteStoreFacadeTests",
         "MXSASTransactionV2UnitTests",
         "MXSessionStartupProgressUnitTests",
         "MXSharedHistoryKeyManagerUnitTests",

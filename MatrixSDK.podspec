@@ -32,7 +32,7 @@ Pod::Spec.new do |s|
       
       ss.source_files = "MatrixSDK", "MatrixSDK/**/*.{h,m}", "MatrixSDK/**/*.{swift}"
       ss.osx.exclude_files = "MatrixSDK/VoIP/MXiOSAudioOutputRoute*.swift"
-      ss.private_header_files = ['MatrixSDK/MatrixSDKSwiftHeader.h', "MatrixSDK/**/*_Private.h"]
+      ss.private_header_files = ['MatrixSDK/MatrixSDKSwiftHeader.h', "MatrixSDK/**/*_Private.h", "MatrixSDK/**/MXSQLiteDatabase+Testing.h"]
       ss.resources = "MatrixSDK/**/*.{xcdatamodeld}"
       ss.frameworks = "CoreData"
 
@@ -48,7 +48,8 @@ Pod::Spec.new do |s|
 
       # TRSC: MXSQLiteStore (ADR-0022). MatrixSDKCrypto exports its own sqlite3_* symbols, so the app's Podfile
       # puts SQLCipher first in this pod's OTHER_LDFLAGS; MXSQLiteDatabase fails closed if it is not.
-      ss.dependency 'SQLCipher', '~> 4.5'
+      # Коды ошибок при чтении первой страницы проверены с SQLCipher 4.10.x.
+      ss.dependency 'SQLCipher', '~> 4.10.0'
   end
 
   s.subspec 'JingleCallStack' do |ss|

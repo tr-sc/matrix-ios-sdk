@@ -166,7 +166,14 @@
                      outcome:(MXSQLiteSchemaOutcome *)outcome
                        error:(NSError **)error
 {
-    int64_t version = [connection int64ForQuery:@"PRAGMA user_version;" defaultValue:0 error:error];
+    // Ошибка чтения версии не означает, что база пустая. Восстановление схемы удаляет таблицы.
+    NSError *readError;
+    int64_t version = [connection int64ForQuery:@"PRAGMA user_version;" defaultValue:INT64_MIN error:&readError];
+    if (readError || version == INT64_MIN)
+    {
+        if (error) *error = readError ?: [NSError errorWithDomain:MXSQLiteErrorDomain code:MXSQLiteErrorSchema userInfo:nil];
+        return NO;
+    }
     if (version == targetVersion)
     {
         *outcome = MXSQLiteSchemaOutcomeUpToDate;

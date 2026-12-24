@@ -472,7 +472,11 @@ typedef void (^MXOnResumeDone)(void);
         NSParameterAssert([self.store respondsToSelector:@selector(stateOfRoom:success:failure:)]);
     }
     
-    self.roomListDataManager = [[MXSDKOptions.sharedInstance.roomListDataManagerClass alloc] init];
+    // При повторном открытии на MXFileStore менеджер уже привязан к этой сессии.
+    if (!_roomListDataManager)
+    {
+        self.roomListDataManager = [[MXSDKOptions.sharedInstance.roomListDataManagerClass alloc] init];
+    }
 
     NSDate *startDate = [NSDate date];
     MXTaskProfile *taskProfile = [MXSDKOptions.sharedInstance.profiler startMeasuringTaskWithName:MXTaskProfileNameStartupMountData];
@@ -584,7 +588,18 @@ typedef void (^MXOnResumeDone)(void);
         }];
 
     } failure:^(NSError *error) {
+        if (self.store != store || !self->matrixRestClient) return;
         [self setState:MXSessionStateInitialised];
+        // До монтирования данных и запуска крипто можно продолжить эту сессию на файловом сторе.
+        BOOL transient = [error.domain isEqualToString:MXSQLiteErrorDomain] && error.code == MXSQLiteErrorTransient;
+        if ([store isKindOfClass:MXSQLiteSessionStore.class]
+            && (transient || [MXSQLiteSessionStore hasTemporaryFileStoreForUserId:self.credentials.userId]))
+        {
+            [store close];
+            MXFileStore *fallback = [MXSQLiteSessionStore temporaryFileStoreForCredentials:self.credentials];
+            [self setStore:fallback success:onStoreDataReady failure:failure];
+            return;
+        }
 
         if (failure)
         {
@@ -601,7 +616,17 @@ typedef void (^MXOnResumeDone)(void);
     // AFTER setStore. Mount its persisted user/account data and rooms
     // now as well, without treating a Sliding Sync position as a
     // classic /sync token or changing the selected sync transport.
-    BOOL hasSlidingSyncCheckpoint = MXSlidingSyncHasPersistedPosition(self.credentials);
+    BOOL hasSlidingSyncCheckpoint;
+    if ([self.store isKindOfClass:MXSQLiteStore.class])
+    {
+        // После запуска на временном MXFileStore позиция в настройках относится к другой базе.
+        id position = ((MXSQLiteStore *)self.store).trscSlidingSyncState[@"position"];
+        hasSlidingSyncCheckpoint = [position isKindOfClass:NSString.class] && [position length] > 0;
+    }
+    else
+    {
+        hasSlidingSyncCheckpoint = MXSlidingSyncHasPersistedPosition(self.credentials);
+    }
     if (!(self.store.isPermanent && (self.isEventStreamInitialised || hasSlidingSyncCheckpoint)))
     {
         // Create self.myUser instance to expose the user id as soon as possible
@@ -658,13 +683,23 @@ typedef void (^MXOnResumeDone)(void);
     {
         MXLogWarning(@"[MXFileStore] Detected missing rooms, expected: %tu, got: %tu", roomIDs.count, numberOfSummaries);
 
-        fixSummariesLastMessages = YES;
-        //  remove all room summaries
-        [self.store.roomSummaryStore removeAllSummaries];
+        // Даже один импортированный черновик добавляет строку комнаты без сводки.
+        // В SQLite сохраняем остальные сводки, в том числе доступные только офлайн.
+        NSSet<NSString *> *existingRooms;
+        if ([self.store isKindOfClass:MXSQLiteStore.class])
+        {
+            existingRooms = [NSSet setWithArray:self.store.roomSummaryStore.rooms];
+        }
+        else
+        {
+            fixSummariesLastMessages = YES;
+            [self.store.roomSummaryStore removeAllSummaries];
+        }
 
         //  recreate room summaries
         for (NSString *roomID in roomIDs)
         {
+            if ([existingRooms containsObject:roomID]) continue;
             dispatch_group_enter(dispatchGroupRooms);
 
             [MXRoomState loadRoomStateFromStore:self.store

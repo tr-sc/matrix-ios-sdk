@@ -72,11 +72,17 @@ final class MXSQLiteDatabaseTests: XCTestCase {
 
     func testCipherIsLinked() throws {
         let database = try sandbox.open()
-        XCTAssertFalse(database.cipherVersion.isEmpty)
+        defer { database.close() }
+        XCTAssertTrue(database.cipherVersion.hasPrefix("4.10."))
+        #if os(macOS)
+        // В автономной сборке поды слинкованы статически с MatrixSDK.
+        XCTAssertTrue(MXSQLiteDatabase.sqliteLibraryPath.contains("/MatrixSDK.framework/"))
+        #else
         XCTAssertTrue(
             MXSQLiteDatabase.sqliteLibraryPath.contains("SQLCipher"),
             "MatrixSDK resolves sqlite3_open_v2 into \(MXSQLiteDatabase.sqliteLibraryPath)"
         )
+        #endif
         XCTAssertFalse(MXSQLiteDatabase.sqliteLibraryPath.contains("MatrixSDKCrypto"))
     }
 
@@ -111,8 +117,11 @@ final class MXSQLiteDatabaseTests: XCTestCase {
 
         let other = try sandbox.keys.keyMaterial(forIdentifier: "other", create: true)
         XCTAssertThrowsError(try sandbox.open(material: other)) { error in
-            XCTAssertEqual((error as NSError).code, MXSQLiteError.Code.keyRejected.rawValue)
+            self.assertWrongMaterialRejected(error)
         }
+        let original = try sandbox.open()
+        defer { original.close() }
+        XCTAssertEqual(original.readValue { $0.scalarInt("PRAGMA user_version") }, Int64(MXSQLiteSchema.currentVersion))
     }
 
     func testWrongSaltIsRejected() throws {
@@ -124,7 +133,24 @@ final class MXSQLiteDatabaseTests: XCTestCase {
         salt[0] ^= 0xff
         let wrongSalt = MXSQLiteKeyMaterial(key: material.key, salt: salt)
         XCTAssertThrowsError(try sandbox.open(material: wrongSalt)) { error in
-            XCTAssertEqual((error as NSError).code, MXSQLiteError.Code.keyRejected.rawValue)
+            self.assertWrongMaterialRejected(error)
+        }
+        let original = try sandbox.open()
+        defer { original.close() }
+        XCTAssertEqual(original.readValue { $0.scalarInt("PRAGMA user_version") }, Int64(MXSQLiteSchema.currentVersion))
+    }
+
+    private func assertWrongMaterialRejected(_ error: Error) {
+        let failure = error as NSError
+        XCTAssertEqual(failure.domain, MXSQLiteErrorDomain)
+        // SQLCipher 4.10 с открытым заголовком может вернуть NOMEM при несовпадении материала.
+        // В этом случае данных для автоматического сброса недостаточно.
+        let code = failure.userInfo[MXSQLiteErrorResultCodeKey] as? Int
+        if code == 7 {
+            XCTAssertEqual(failure.code, MXSQLiteError.Code.transient.rawValue)
+        } else {
+            XCTAssertEqual(failure.code, MXSQLiteError.Code.keyRejected.rawValue)
+            XCTAssertTrue(code == 11 || code == 26)
         }
     }
 

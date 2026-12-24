@@ -119,6 +119,8 @@ FOUNDATION_EXPORT int64_t const MXRoomHoleOpenEnd;
 - (void)store:(id<MXStore>)store didReadPageInMilliseconds:(double)milliseconds events:(NSUInteger)events roomId:(NSString *)roomId;
 /// Запись ответа догрузки в дыру.
 - (void)store:(id<MXStore>)store didFillHoleInMilliseconds:(double)milliseconds events:(NSUInteger)events roomId:(NSString *)roomId;
+/// Открытие завершилось ошибкой. Делегат не должен публиковать пути и тексты ошибок.
+- (void)store:(id<MXStore>)store didFailToOpenWithError:(NSError *)error;
 /// База пересоздана (`reason`: `key_rejected`, `schema_mismatch`, `corrupt`, …).
 - (void)store:(id<MXStore>)store didResetWithReason:(NSString *)reason;
 @end
