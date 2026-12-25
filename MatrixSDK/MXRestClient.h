@@ -1579,6 +1579,35 @@ NS_REFINED_FOR_SWIFT;
                         failure:(void (^)(NSError *error))failure NS_REFINED_FOR_SWIFT;
 
 /**
+ Get the rooms the user is currently joined to according to the homeserver.
+
+ @param success A block object called when the operation succeeds. It provides the raw
+ `joined_rooms` array.
+ @param failure A block object called when the operation fails.
+
+ @return a MXHTTPOperation instance.
+ */
+- (MXHTTPOperation*)joinedRoomsWithSuccess:(void (^)(NSArray<NSString *> *joinedRooms))success
+                                   failure:(void (^)(NSError *error))failure;
+
+/**
+ Get one state event of a room from the homeserver.
+
+ @param roomId the id of the room.
+ @param eventType the type of the state event.
+ @param stateKey the state key of the state event.
+ @param success A block object called when the operation succeeds. It provides the event JSON.
+ @param failure A block object called when the operation fails.
+
+ @return a MXHTTPOperation instance.
+ */
+- (MXHTTPOperation*)stateEventOfRoom:(NSString*)roomId
+                           eventType:(NSString*)eventType
+                            stateKey:(NSString*)stateKey
+                             success:(void (^)(NSDictionary *event))success
+                             failure:(void (^)(NSError *error))failure;
+
+/**
  Inform the home server that the user is typing (or not) in this room.
 
  @param roomId the id of the room.

@@ -262,6 +262,8 @@ typedef void (^MXOnResumeDone)(void);
 
 @property (nonatomic, strong) MXSessionStartupProgress *startupProgress;
 
+@property (nonatomic, strong) MXGoneRoomsManager *goneRoomsManager;
+
 @property (nonatomic, readwrite) BOOL roomListReady;
 @property (nonatomic, strong, readwrite) MXSlidingSyncRoomListState *roomListState;
 @property (atomic, copy, readwrite) NSArray<NSString *> *slidingSyncRoomOrder;
@@ -409,6 +411,7 @@ typedef void (^MXOnResumeDone)(void);
         [_homeserverCapabilitiesService updateWithCompletion:nil];
         
         _startupProgress = [[MXSessionStartupProgress alloc] init];
+        _goneRoomsManager = [[MXGoneRoomsManager alloc] initWithSession:self];
 
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onDidDecryptEvent:) name:kMXEventDidDecryptNotification object:nil];
 
@@ -4240,6 +4243,11 @@ static NSNumber *MXSlidingSyncBumpStampForRoom(NSDictionary *room, NSString *mem
     }
     
     return nil;
+}
+
+- (BOOL)trscIsRoomGone:(NSString *)roomId
+{
+    return [self.goneRoomsManager isRoomGoneWithRoomId:roomId];
 }
 
 - (MXHTTPOperation *)getOrCreateDirectJoinedRoomWithUserId:(NSString *)userId

@@ -1089,6 +1089,15 @@ typedef void (^MXOnBackgroundSyncFail)(NSError *error);
 - (MXRoom *)directJoinedRoomWithUserId:(NSString*)userId;
 
 /**
+ Whether the room is a locally known room that the homeserver no longer has for this user.
+ Such a room must not be reused as an existing direct chat.
+
+ @param roomId the room identifier.
+ @return YES when the room has been verified as gone.
+ */
+- (BOOL)trscIsRoomGone:(NSString *)roomId;
+
+/**
  Return the first joined direct chat listed in account data for this user,
  or it will create one if no room exists yet.
  */

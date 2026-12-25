@@ -3141,6 +3141,71 @@ andUnauthenticatedHandler: (MXRestClientUnauthenticatedHandler)unauthenticatedHa
                                  }];
 }
 
+- (MXHTTPOperation*)joinedRoomsWithSuccess:(void (^)(NSArray<NSString *> *joinedRooms))success
+                                   failure:(void (^)(NSError *error))failure
+{
+    NSString *path = [NSString stringWithFormat:@"%@/joined_rooms", apiPathPrefix];
+
+    MXWeakify(self);
+    return [httpClient requestWithMethod:@"GET"
+                                    path:path
+                              parameters:nil
+                                 success:^(id JSONResponse) {
+                                     MXStrongifyAndReturnIfNil(self);
+
+                                     NSArray *joinedRooms = [JSONResponse isKindOfClass:NSDictionary.class]
+                                         ? ((NSDictionary *)JSONResponse)[@"joined_rooms"]
+                                         : nil;
+                                     if (![joinedRooms isKindOfClass:NSArray.class])
+                                     {
+                                         joinedRooms = nil;
+                                     }
+                                     if (success)
+                                     {
+                                         [self dispatchProcessing:nil andCompletion:^{
+                                             success(joinedRooms);
+                                         }];
+                                     }
+                                 }
+                                 failure:^(NSError *error) {
+                                     MXStrongifyAndReturnIfNil(self);
+                                     [self dispatchFailure:error inBlock:failure];
+                                 }];
+}
+
+- (MXHTTPOperation*)stateEventOfRoom:(NSString*)roomId
+                           eventType:(NSString*)eventType
+                            stateKey:(NSString*)stateKey
+                             success:(void (^)(NSDictionary *event))success
+                             failure:(void (^)(NSError *error))failure
+{
+    NSString *path = [NSString stringWithFormat:@"%@/rooms/%@/state/%@/%@",
+                      apiPathPrefix,
+                      [MXTools encodeURIComponent:roomId],
+                      [MXTools encodeURIComponent:eventType],
+                      [MXTools encodeURIComponent:stateKey]];
+
+    MXWeakify(self);
+    return [httpClient requestWithMethod:@"GET"
+                                    path:path
+                              parameters:nil
+                                 success:^(id JSONResponse) {
+                                     MXStrongifyAndReturnIfNil(self);
+
+                                     NSDictionary *event = [JSONResponse isKindOfClass:NSDictionary.class] ? JSONResponse : nil;
+                                     if (success)
+                                     {
+                                         [self dispatchProcessing:nil andCompletion:^{
+                                             success(event);
+                                         }];
+                                     }
+                                 }
+                                 failure:^(NSError *error) {
+                                     MXStrongifyAndReturnIfNil(self);
+                                     [self dispatchFailure:error inBlock:failure];
+                                 }];
+}
+
 - (MXHTTPOperation*)sendTypingNotificationInRoom:(NSString*)roomId
                                           typing:(BOOL)typing
                                          timeout:(NSUInteger)timeout
