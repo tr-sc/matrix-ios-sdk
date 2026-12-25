@@ -226,6 +226,11 @@
 
     if (event)
     {
+        if (event.isRedactedEvent)
+        {
+            MXLogDebug(@"[MXAggregations] handleReplace: Target event is already redacted, ignoring.");
+            return;
+        }
         if (![event.sender isEqualToString:replaceEvent.sender])
         {
             //  not coming from the original sender, ignore
