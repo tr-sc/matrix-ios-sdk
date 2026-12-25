@@ -19,6 +19,8 @@ typedef NS_OPTIONS(int64_t, MXSQLiteEventFlags)
     MXSQLiteEventFlagEncrypted     = 1 << 2,
     MXSQLiteEventFlagDecryptFailed = 1 << 3,
     MXSQLiteEventFlagThreadRoot    = 1 << 4,
+    /// Загружено только веткой (не основной лентой комнаты): не двигает живой край комнаты.
+    MXSQLiteEventFlagThreadOnly    = 1 << 5,
 };
 
 /**
@@ -29,6 +31,13 @@ typedef NS_OPTIONS(int64_t, MXSQLiteEventFlags)
 
 /// Из события SDK. `ord`/`sub`/`exact` решает вызывающий.
 - (instancetype)initWithEvent:(MXEvent *)event roomId:(NSString *)roomId ord:(int64_t)ord sub:(int64_t)sub exact:(BOOL)exact;
+/// Из события SDK с пометкой `threadOnly` (загружено только веткой, не основной лентой комнаты).
+- (instancetype)initWithEvent:(MXEvent *)event
+                       roomId:(NSString *)roomId
+                          ord:(int64_t)ord
+                          sub:(int64_t)sub
+                        exact:(BOOL)exact
+                   threadOnly:(BOOL)threadOnly;
 /// Из строки запроса `+selectColumns`.
 - (instancetype)initWithStatement:(MXSQLiteStatement *)statement roomId:(NSString *)roomId;
 - (instancetype)init NS_UNAVAILABLE;
@@ -105,6 +114,8 @@ typedef NS_ENUM(NSInteger, MXSQLiteThreadScope)
 @property (nonatomic) BOOL excludeState;
 /// Без связей этих типов (`rel_type IS NULL OR rel_type NOT IN …`).
 @property (nonatomic, copy, nullable) NSSet<NSString *> *excludedRelTypes;
+/// Без событий, загруженных только веткой (`(flags & 32) = 0`).
+@property (nonatomic) BOOL excludeThreadOnly;
 /// Только эта строка (точечное чтение).
 @property (nonatomic, copy, nullable) NSString *eventId;
 

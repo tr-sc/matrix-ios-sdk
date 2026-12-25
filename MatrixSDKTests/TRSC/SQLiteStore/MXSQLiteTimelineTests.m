@@ -17,6 +17,10 @@
                                   threadId:(NSString *)threadId;
 @end
 
+@interface MXAggregations (TrscTimelineTests)
+- (void)handleDecryptedEvent:(MXEvent *)event;
+@end
+
 static NSString *const kRoomId = @"!timeline:example.org";
 static NSString *const kMe = @"@me:example.org";
 static NSString *const kPeer = @"@peer:example.org";
@@ -730,6 +734,61 @@ static int64_t TrscFakeNowMs(void)
     XCTAssertEqualObjects(_server.requests, @[@"context $e10"], @"the legacy path asks /context even for a stored event");
     XCTAssertEqual([memory messagesEnumeratorForRoom:kRoomId].remaining, 20u, @"the window does not go into the session store");
     [past destroy];
+}
+
+- (void)testEditOfRedactedEventIsIgnoredByAggregations
+{
+    uint64_t nowMs = (uint64_t)(NSDate.date.timeIntervalSince1970 * 1000);
+    MXEvent *original = [MXEvent modelFromJSON:@{
+        @"event_id": @"$orig1",
+        @"room_id": kRoomId,
+        @"type": kMXEventTypeStringRoomMessage,
+        @"sender": @"@alice:example.org",
+        @"origin_server_ts": @(nowMs - 3000),
+        @"content": @{ @"msgtype": kMXMessageTypeText, @"body": @"hello" },
+        @"unsigned": @{ @"trsc.count": @"1" },
+    }];
+    MXEvent *redaction = [MXEvent modelFromJSON:@{
+        @"event_id": @"$red1",
+        @"room_id": kRoomId,
+        @"type": kMXEventTypeStringRoomRedaction,
+        @"sender": @"@alice:example.org",
+        @"redacts": @"$orig1",
+        @"origin_server_ts": @(nowMs - 2000),
+        @"content": @{},
+        @"unsigned": @{ @"trsc.count": @"2" },
+    }];
+    MXEvent *lateEdit = [MXEvent modelFromJSON:@{
+        @"event_id": @"$edit1",
+        @"room_id": kRoomId,
+        @"type": kMXEventTypeStringRoomMessage,
+        @"sender": @"@alice:example.org",
+        @"origin_server_ts": @(nowMs - 1000),
+        @"content": @{
+            @"msgtype": kMXMessageTypeText,
+            @"body": @"* resurrected",
+            @"m.new_content": @{ @"msgtype": kMXMessageTypeText, @"body": @"resurrected" },
+            @"m.relates_to": @{ @"rel_type": MXEventRelationTypeReplace, @"event_id": @"$orig1" },
+        },
+        @"unsigned": @{ @"trsc.count": @"3" },
+    }];
+
+    [_store storeEventForRoom:kRoomId event:original direction:MXTimelineDirectionForwards];
+    [_store storeEventForRoom:kRoomId event:redaction direction:MXTimelineDirectionForwards];
+    [self commit];
+
+    __block NSInteger editNotifications = 0;
+    id listener = [_session.aggregations listenToEditsUpdateInRoom:kRoomId block:^(MXEvent *replaceEvent) {
+        editNotifications++;
+    }];
+
+    [_session.aggregations handleDecryptedEvent:lateEdit];
+
+    XCTAssertEqual(editNotifications, 0, @"правка удалённого сообщения не должна уведомлять слушателей");
+    MXEvent *stored = [_store eventWithEventId:@"$orig1" inRoom:kRoomId];
+    XCTAssertTrue(stored.isRedactedEvent, @"удалённое событие должно остаться удалённым");
+    XCTAssertNil(stored.content[@"body"], @"текст правки не должен возвращаться в удалённое событие");
+    [_session.aggregations removeListener:listener];
 }
 
 @end

@@ -43,6 +43,16 @@ static NSDictionary *MXSQLiteJSONObject(NSData *data)
 
 - (instancetype)initWithEvent:(MXEvent *)event roomId:(NSString *)roomId ord:(int64_t)ord sub:(int64_t)sub exact:(BOOL)exact
 {
+    return [self initWithEvent:event roomId:roomId ord:ord sub:sub exact:exact threadOnly:NO];
+}
+
+- (instancetype)initWithEvent:(MXEvent *)event
+                       roomId:(NSString *)roomId
+                          ord:(int64_t)ord
+                          sub:(int64_t)sub
+                        exact:(BOOL)exact
+                   threadOnly:(BOOL)threadOnly
+{
     self = [super init];
     if (self)
     {
@@ -64,6 +74,7 @@ static NSDictionary *MXSQLiteJSONObject(NSData *data)
         if (event.isRedactedEvent) flags |= MXSQLiteEventFlagRedacted;
         if (event.isEncrypted) flags |= MXSQLiteEventFlagEncrypted;
         if (event.isEncrypted && event.decryptionError) flags |= MXSQLiteEventFlagDecryptFailed;
+        if (threadOnly) flags |= MXSQLiteEventFlagThreadOnly;
         _flags = flags;
     }
     return self;
@@ -203,6 +214,7 @@ static NSDictionary *MXSQLiteJSONObject(NSData *data)
     copy.relType = _relType;
     copy.excludeState = _excludeState;
     copy.excludedRelTypes = _excludedRelTypes;
+    copy.excludeThreadOnly = _excludeThreadOnly;
     copy.eventId = _eventId;
     return copy;
 }
@@ -236,6 +248,7 @@ static NSDictionary *MXSQLiteJSONObject(NSData *data)
     if (_relType && ![row.relType isEqualToString:_relType]) return NO;
     if (_excludeState && row.stateKey) return NO;
     if (_excludedRelTypes && row.relType && [_excludedRelTypes containsObject:row.relType]) return NO;
+    if (_excludeThreadOnly && (row.flags & MXSQLiteEventFlagThreadOnly)) return NO;
     return YES;
 }
 
@@ -296,6 +309,7 @@ static NSDictionary *MXSQLiteJSONObject(NSData *data)
     if (_relatesTo) [sql appendFormat:@" AND relates_to = %@", param(_relatesTo)];
     if (_relType) [sql appendFormat:@" AND rel_type = %@", param(_relType)];
     if (_excludeState) [sql appendString:@" AND state_key IS NULL"];
+    if (_excludeThreadOnly) [sql appendString:@" AND (flags & 32) = 0"];
     if (_excludedRelTypes.count)
     {
         NSMutableArray *placeholders = [NSMutableArray array];

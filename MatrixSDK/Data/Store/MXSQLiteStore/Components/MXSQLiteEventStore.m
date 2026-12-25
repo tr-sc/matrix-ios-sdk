@@ -323,12 +323,54 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
 }
 
 /// Самое новое событие ленты строго ниже `order` (INT64_MAX — без ограничения), без фильтра типов.
+/// Для основной ленты (`kMainSpace`) не учитывает события, загруженные только веткой.
 - (MXSQLiteEventRow *)topRowInRoom:(NSString *)roomId space:(NSString *)space belowOrder:(int64_t)order layers:(NSArray *)layers
 {
     if (order == INT64_MIN) return nil;
     MXSQLiteEventFilter *filter = [self filterForSpace:space types:nil];
+    if (!space.length) filter.excludeThreadOnly = YES;
     if (order != INT64_MAX) filter.maxOrder = order - 1;
     return [self rowsInRoom:roomId filter:filter descending:YES limit:1 layers:layers].lastObject;
+}
+
+/// Под замком: все известные пространства веток комнаты (из таблицы `hole`, событий с `thread_id` и накладки).
+- (NSSet<NSString *> *)knownThreadSpacesInRoom:(NSString *)roomId layers:(NSArray<MXSQLitePendingBatch *> *)layers
+{
+    NSMutableSet<NSString *> *spaces = [NSMutableSet set];
+    BOOL cleared = NO;
+    for (MXSQLitePendingBatch *layer in layers.reverseObjectEnumerator)
+    {
+        MXSQLitePendingRoom *room = layer.rooms[roomId];
+        if (!room) continue;
+        for (NSString *space in room.holes)
+        {
+            if (space.length) [spaces addObject:space];
+        }
+        for (MXSQLiteEventRow *row in room.events.objectEnumerator)
+        {
+            if (row.threadId.length) [spaces addObject:row.threadId];
+        }
+        if (room.clearAll) { cleared = YES; break; }
+    }
+    if (!cleared)
+    {
+        NSArray<NSString *> *storedHoles = [self read:^id(MXSQLiteConnection *connection, int64_t rid) {
+            return [connection query:@"SELECT DISTINCT space FROM hole WHERE rid = ?1 AND space <> ''"
+                                bind:^(MXSQLiteStatement *s) { [s bindInt64:rid at:1]; }
+                                 row:^id(MXSQLiteStatement *s) { return [s textAt:0]; }
+                               error:nil];
+        } roomId:roomId];
+        if (storedHoles.count) [spaces addObjectsFromArray:storedHoles];
+
+        NSArray<NSString *> *storedThreads = [self read:^id(MXSQLiteConnection *connection, int64_t rid) {
+            return [connection query:@"SELECT DISTINCT thread_id FROM event WHERE rid = ?1 AND thread_id IS NOT NULL"
+                                bind:^(MXSQLiteStatement *s) { [s bindInt64:rid at:1]; }
+                                 row:^id(MXSQLiteStatement *s) { return [s textAt:0]; }
+                               error:nil];
+        } roomId:roomId];
+        if (storedThreads.count) [spaces addObjectsFromArray:storedThreads];
+    }
+    return spaces;
 }
 
 #pragma mark - Segments (pages)
@@ -525,32 +567,33 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
 
 /// Под замком. Строка для события: позиция из trsc.count; у уже известного события — его позиция; иначе временная
 /// рядом с краем, куда событие пришло (sub отличает её от настоящего ord).
-- (MXSQLiteEventRow *)rowForEvent:(MXEvent *)event roomId:(NSString *)roomId direction:(MXTimelineDirection)direction
+- (MXSQLiteEventRow *)rowForEvent:(MXEvent *)event roomId:(NSString *)roomId direction:(MXTimelineDirection)direction threadOnly:(BOOL)threadOnly
 {
     MXSQLiteEventRow *existing = [self rowWithEventId:event.eventId inRoom:roomId];
+    BOOL effectiveThreadOnly = threadOnly && (!existing || (existing.flags & MXSQLiteEventFlagThreadOnly) != 0);
     if (event.hasTrscOrder)
     {
         int64_t ord = event.trscOrder;
         if (existing && existing.ord == ord && existing.exactOrder)
         {
-            return [[MXSQLiteEventRow alloc] initWithEvent:event roomId:roomId ord:ord sub:existing.sub exact:YES];
+            return [[MXSQLiteEventRow alloc] initWithEvent:event roomId:roomId ord:ord sub:existing.sub exact:YES threadOnly:effectiveThreadOnly];
         }
         // Если на этом `ord` уже лежит другое событие, сдвигаем `sub` выше, чтобы не затирать соседа.
         MXSQLiteEventFilter *sameOrder = [MXSQLiteEventFilter filterFromOrder:ord toOrder:ord];
         MXSQLiteEventRow *topSibling = [self rowsInRoom:roomId filter:sameOrder descending:YES limit:1 layers:_layers].lastObject;
         int64_t sub = (topSibling && ![topSibling.eventId isEqualToString:event.eventId]) ? topSibling.sub + 1 : 0;
-        return [[MXSQLiteEventRow alloc] initWithEvent:event roomId:roomId ord:ord sub:sub exact:YES];
+        return [[MXSQLiteEventRow alloc] initWithEvent:event roomId:roomId ord:ord sub:sub exact:YES threadOnly:effectiveThreadOnly];
     }
     if (existing)
     {
-        return [[MXSQLiteEventRow alloc] initWithEvent:event roomId:roomId ord:existing.ord sub:existing.sub exact:existing.exactOrder];
+        return [[MXSQLiteEventRow alloc] initWithEvent:event roomId:roomId ord:existing.ord sub:existing.sub exact:existing.exactOrder threadOnly:effectiveThreadOnly];
     }
     BOOL forwards = direction == MXTimelineDirectionForwards;
     NSArray *edgeRows = [self rowsInRoom:roomId filter:[MXSQLiteEventFilter new] descending:forwards limit:1];
     MXSQLiteEventRow *edge = forwards ? edgeRows.lastObject : edgeRows.firstObject;
     int64_t ord = edge ? edge.ord : 0;
     int64_t sub = edge ? (forwards ? edge.sub + 1 : edge.sub - 1) : 1;
-    return [[MXSQLiteEventRow alloc] initWithEvent:event roomId:roomId ord:ord sub:sub exact:NO];
+    return [[MXSQLiteEventRow alloc] initWithEvent:event roomId:roomId ord:ord sub:sub exact:NO threadOnly:effectiveThreadOnly];
 }
 
 /// Под замком.
@@ -620,7 +663,12 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
 /// Возвращает txn_id для снятия исходящего (или nil).
 - (NSString *)insertEvent:(MXEvent *)event roomId:(NSString *)roomId direction:(MXTimelineDirection)direction row:(MXSQLiteEventRow **)rowOut
 {
-    MXSQLiteEventRow *row = [self rowForEvent:event roomId:roomId direction:direction];
+    return [self insertEvent:event roomId:roomId direction:direction threadOnly:NO row:rowOut];
+}
+
+- (NSString *)insertEvent:(MXEvent *)event roomId:(NSString *)roomId direction:(MXTimelineDirection)direction threadOnly:(BOOL)threadOnly row:(MXSQLiteEventRow **)rowOut
+{
+    MXSQLiteEventRow *row = [self rowForEvent:event roomId:roomId direction:direction threadOnly:threadOnly];
     MXSQLitePendingRoom *room = [self.currentBatch roomForWrite:roomId];
 
     // Редакция пришла раньше цели (история назад): применяется при вставке цели.
@@ -629,7 +677,12 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
     {
         MXEvent *pruned = [event prune];
         pruned.redactedBecause = redaction;
-        row = [[MXSQLiteEventRow alloc] initWithEvent:pruned roomId:roomId ord:row.ord sub:row.sub exact:row.exactOrder];
+        row = [[MXSQLiteEventRow alloc] initWithEvent:pruned
+                                               roomId:roomId
+                                                  ord:row.ord
+                                                  sub:row.sub
+                                                exact:row.exactOrder
+                                           threadOnly:(row.flags & MXSQLiteEventFlagThreadOnly) != 0];
         [room.pendingRedactions removeObjectForKey:event.eventId];
         [room.resolvedRedactions addObject:event.eventId];
     }
@@ -664,7 +717,12 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
         {
             MXEvent *pruned = [target.event prune];
             pruned.redactedBecause = event.JSONDictionary;
-            [self putRow:[[MXSQLiteEventRow alloc] initWithEvent:pruned roomId:roomId ord:target.ord sub:target.sub exact:target.exactOrder]
+            [self putRow:[[MXSQLiteEventRow alloc] initWithEvent:pruned
+                                                          roomId:roomId
+                                                             ord:target.ord
+                                                             sub:target.sub
+                                                           exact:target.exactOrder
+                                                      threadOnly:(target.flags & MXSQLiteEventFlagThreadOnly) != 0]
                   roomId:roomId];
         }
     }
@@ -751,7 +809,12 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
     // Удаление необратимо, даже если расшифровка исходного события завершилась позже.
     if (existing && !(existing.flags & MXSQLiteEventFlagRedacted))
     {
-        [self putRow:[[MXSQLiteEventRow alloc] initWithEvent:event roomId:roomId ord:existing.ord sub:existing.sub exact:existing.exactOrder]
+        [self putRow:[[MXSQLiteEventRow alloc] initWithEvent:event
+                                                      roomId:roomId
+                                                         ord:existing.ord
+                                                         sub:existing.sub
+                                                       exact:existing.exactOrder
+                                                  threadOnly:(existing.flags & MXSQLiteEventFlagThreadOnly) != 0]
               roomId:roomId];
     }
     [_lock unlock];
@@ -1284,35 +1347,22 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
 
 #pragma mark - MXTimelineStore: writes
 
-- (void)noteSyncTimelineInRoom:(NSString *)roomId firstEvent:(MXEvent *)firstEvent limited:(BOOL)limited prevBatch:(NSString *)prevBatch
+/// Под замком: обновить дыры пространства `space` по результатам `noteSyncTimelineInRoom:`.
+- (void)applySyncToSpace:(NSString *)space
+                  inRoom:(NSString *)roomId
+                   first:(int64_t)first
+              firstKnown:(BOOL)firstKnown
+              firstToken:(NSString *)firstToken
+                 limited:(BOOL)limited
+                    live:(NSNumber *)live
+       excludeThreadOnly:(BOOL)excludeThreadOnly
 {
-    if (!firstEvent || !roomId.length) return;
-    [_lock lock];
-    BOOL firstKnown = [self rowWithEventId:firstEvent.eventId inRoom:roomId] != nil;
-    int64_t first;
-    if (firstEvent.hasTrscOrder)
-    {
-        first = firstEvent.trscOrder;
-    }
-    else
-    {
-        MXSQLiteEventRow *top = [self topRowInRoom:roomId space:kMainSpace belowOrder:INT64_MAX layers:_layers];
-        first = top ? top.ord : 0;
-    }
-    NSString *firstToken = firstEvent.unsignedData.trscCount ?: prevBatch;
-
-    MXSQLiteHoleSet *set = [self holeSetForWriteInRoom:roomId space:kMainSpace];
+    MXSQLiteHoleSet *set = [self holeSetForWriteInRoom:roomId space:space];
     NSArray *before = set.holes;
 
     // Пачка непрерывна от первого события до «сейчас»: всё, что выше него, известно.
     [set fillFromOrder:first toOrder:INT64_MAX lowToken:firstToken highToken:nil];
 
-    NSNumber *live = [self liveOrderOfRoom:roomId layers:_layers];
-    if (!live)
-    {
-        MXSQLiteEventRow *below = [self topRowInRoom:roomId space:kMainSpace belowOrder:first layers:_layers];
-        live = below ? @(below.ord) : nil;
-    }
     if (!limited)
     {
         // Продолжение живого края: между ним и пачкой дыр нет (у новой комнаты — вся история в пачке).
@@ -1325,7 +1375,10 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
         NSMutableArray<NSNumber *> *bounds = [NSMutableArray arrayWithObject:@(lower)];
         if (lower < first && ![MXSQLiteHoleSet isEmptyRangeLower:lower upper:first])
         {
-            MXSQLiteEventFilter *between = [MXSQLiteEventFilter filterFromOrder:lower == INT64_MIN ? INT64_MIN : lower + 1 toOrder:first - 1];
+            MXSQLiteEventFilter *between = [self filterForSpace:space types:nil];
+            between.minOrder = lower == INT64_MIN ? INT64_MIN : lower + 1;
+            between.maxOrder = first - 1;
+            between.excludeThreadOnly = excludeThreadOnly;
             for (MXSQLiteEventRow *row in [self rowsInRoom:roomId filter:between descending:NO limit:NSUIntegerMax layers:_layers])
             {
                 if (row.ord != bounds.lastObject.longLongValue) [bounds addObject:@(row.ord)];
@@ -1340,21 +1393,91 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
             [set addHoleWithLowerOrder:lo upperOrder:hi backwardToken:backward forwardToken:forward];
         }
     }
-    [self installHoleSet:set before:before space:kMainSpace roomId:roomId];
+    [self installHoleSet:set before:before space:space roomId:roomId];
+}
+
+- (void)noteSyncTimelineInRoom:(NSString *)roomId firstEvent:(MXEvent *)firstEvent limited:(BOOL)limited prevBatch:(NSString *)prevBatch
+{
+    if (!firstEvent || !roomId.length) return;
+    [_lock lock];
+    MXSQLiteEventRow *existingFirst = [self rowWithEventId:firstEvent.eventId inRoom:roomId];
+    // Событие, загруженное только веткой, не закрывает пропуск основной ленты комнаты.
+    BOOL firstKnownInRoom = existingFirst != nil && !(existingFirst.flags & MXSQLiteEventFlagThreadOnly);
+    int64_t first;
+    if (firstEvent.hasTrscOrder)
+    {
+        first = firstEvent.trscOrder;
+    }
+    else
+    {
+        MXSQLiteEventRow *top = [self topRowInRoom:roomId space:kMainSpace belowOrder:INT64_MAX layers:_layers];
+        first = top ? top.ord : 0;
+    }
+    NSString *firstToken = firstEvent.unsignedData.trscCount ?: prevBatch;
+
+    NSNumber *roomLive = [self liveOrderOfRoom:roomId layers:_layers];
+    if (!roomLive)
+    {
+        MXSQLiteEventRow *below = [self topRowInRoom:roomId space:kMainSpace belowOrder:first layers:_layers];
+        roomLive = below ? @(below.ord) : nil;
+    }
+
+    [self applySyncToSpace:kMainSpace
+                    inRoom:roomId
+                     first:first
+                firstKnown:firstKnownInRoom
+                firstToken:firstToken
+                   limited:limited
+                      live:roomLive
+         excludeThreadOnly:YES];
+
+    // Распространяем пропуски и смыкания на все известные ветки комнаты: у каждой свой край,
+    // если ветка уже дочитала ответы дальше основной ленты.
+    for (NSString *threadSpace in [self knownThreadSpacesInRoom:roomId layers:_layers])
+    {
+        MXSQLiteEventRow *threadTop = [self topRowInRoom:roomId space:threadSpace belowOrder:first layers:_layers];
+        NSNumber *threadLive = roomLive;
+        if (threadTop && (!threadLive || threadTop.ord > threadLive.longLongValue))
+        {
+            threadLive = @(threadTop.ord);
+        }
+        BOOL firstKnownInThread = firstKnownInRoom || (existingFirst != nil && [existingFirst.threadId isEqualToString:threadSpace]);
+        [self applySyncToSpace:threadSpace
+                        inRoom:roomId
+                         first:first
+                    firstKnown:firstKnownInThread
+                    firstToken:firstToken
+                       limited:limited
+                          live:threadLive
+             excludeThreadOnly:NO];
+    }
     [_lock unlock];
 }
 
 /// Ответ истории мог задержаться до удаления события. Для расчёта границ берём позицию
 /// сохранённой строки, а её содержимое оставляем удалённым. Вызывается под замком.
-- (NSString *)insertHistoryEvent:(MXEvent *)event roomId:(NSString *)roomId direction:(MXTimelineDirection)direction row:(MXSQLiteEventRow **)rowOut
+- (NSString *)insertHistoryEvent:(MXEvent *)event roomId:(NSString *)roomId direction:(MXTimelineDirection)direction threadOnly:(BOOL)threadOnly row:(MXSQLiteEventRow **)rowOut
 {
     MXSQLiteEventRow *existing = [self rowWithEventId:event.eventId inRoom:roomId];
     if (existing.flags & MXSQLiteEventFlagRedacted)
     {
+        if (!threadOnly && (existing.flags & MXSQLiteEventFlagThreadOnly) && existing.event)
+        {
+            // Удалённое событие пришло в основной ленте: снимаем пометку «только ветка».
+            MXSQLiteEventRow *promoted = [[MXSQLiteEventRow alloc] initWithEvent:existing.event
+                                                                          roomId:roomId
+                                                                             ord:existing.ord
+                                                                             sub:existing.sub
+                                                                           exact:existing.exactOrder
+                                                                      threadOnly:NO];
+            [self putRow:promoted roomId:roomId];
+            *rowOut = promoted;
+            return nil;
+        }
         *rowOut = existing;
         return nil;
     }
-    return [self insertEvent:event roomId:roomId direction:direction row:rowOut];
+    return [self insertEvent:event roomId:roomId direction:direction threadOnly:threadOnly row:rowOut];
 }
 
 /// Вставить события ответа и поправить дыру. Общая часть `applyPage:` и прокладки `applyHistoryGap:`.
@@ -1362,6 +1485,7 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
 {
     NSString *roomId = hole.roomId;
     NSString *space = [MXSQLiteEventStore spaceForThread:hole.threadId];
+    BOOL isThreadHole = space.length > 0;
     CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
     NSMutableArray<NSString *> *txnIds = [NSMutableArray array];
     [_lock lock];
@@ -1370,7 +1494,7 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
     {
         if (!event.eventId.length) continue;
         MXSQLiteEventRow *row;
-        NSString *txnId = [self insertHistoryEvent:event roomId:roomId direction:direction row:&row];
+        NSString *txnId = [self insertHistoryEvent:event roomId:roomId direction:direction threadOnly:isThreadHole row:&row];
         if (txnId) [txnIds addObject:txnId];
         if (row.exactOrder) [orders addObject:@(row.ord)];
     }
@@ -1388,17 +1512,22 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
         if (backwards ? order < edge : order > edge) edge = order;
     }
     MXRoomHole *current = backwards ? [set holeWithUpperOrder:hole.upperOrder] : [set holeWithLowerOrder:hole.lowerOrder];
+    BOOL hasFillRange = NO;
+    int64_t fillFrom = 0, fillTo = 0;
+    NSString *fillLowToken = nil, *fillHighToken = nil;
     if (backwards)
     {
         int64_t top = hole.upperOrder == INT64_MIN ? INT64_MIN : hole.upperOrder - 1;
         if (!end.length)
         {
-            [set fillFromOrder:INT64_MIN toOrder:top lowToken:nil highToken:nil];
-            if (!space.length) [self.currentBatch roomForWrite:roomId].reachedStart = @YES;
+            fillFrom = INT64_MIN; fillTo = top; hasFillRange = YES;
+            [set fillFromOrder:fillFrom toOrder:fillTo lowToken:nil highToken:nil];
+            if (!isThreadHole) [self.currentBatch roomForWrite:roomId].reachedStart = @YES;
         }
         else if (edge != INT64_MAX)
         {
-            [set fillFromOrder:edge toOrder:top lowToken:end highToken:nil];
+            fillFrom = edge; fillTo = top; fillLowToken = end; hasFillRange = YES;
+            [set fillFromOrder:fillFrom toOrder:fillTo lowToken:fillLowToken highToken:nil];
         }
         else if (current)
         {
@@ -1412,11 +1541,13 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
         int64_t bottom = hole.lowerOrder == INT64_MAX ? INT64_MAX : hole.lowerOrder + 1;
         if (!end.length)
         {
-            [set fillFromOrder:bottom toOrder:INT64_MAX lowToken:nil highToken:nil];
+            fillFrom = bottom; fillTo = INT64_MAX; hasFillRange = YES;
+            [set fillFromOrder:fillFrom toOrder:fillTo lowToken:nil highToken:nil];
         }
         else if (edge != INT64_MIN)
         {
-            [set fillFromOrder:bottom toOrder:edge lowToken:nil highToken:end];
+            fillFrom = bottom; fillTo = edge; fillHighToken = end; hasFillRange = YES;
+            [set fillFromOrder:fillFrom toOrder:fillTo lowToken:nil highToken:fillHighToken];
         }
         else if (current)
         {
@@ -1425,6 +1556,19 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
         }
     }
     [self installHoleSet:set before:before space:space roomId:roomId];
+
+    // Страница `/messages` основной ленты приносит и ответы веток в этом интервале: закрываем
+    // перекрывающиеся участки дыр в известных ветках комнаты.
+    if (!isThreadHole && hasFillRange)
+    {
+        for (NSString *threadSpace in [self knownThreadSpacesInRoom:roomId layers:_layers])
+        {
+            MXSQLiteHoleSet *tSet = [self holeSetForWriteInRoom:roomId space:threadSpace];
+            NSArray *tBefore = tSet.holes;
+            [tSet fillFromOrder:fillFrom toOrder:fillTo lowToken:fillLowToken highToken:fillHighToken];
+            [self installHoleSet:tSet before:tBefore space:threadSpace roomId:roomId];
+        }
+    }
     [_lock unlock];
     if (txnIds.count) [self consumeOutgoingForTransactionIds:txnIds roomId:roomId];
 
@@ -1443,9 +1587,9 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
 
 /// Под замком: позиции `low … high` (окно или одно событие) стали известны вне непрерывной ленты.
 /// Пересекает дыры — режет их; лежит выше всего известного — окружается дырами от края и до открытого верха.
-- (void)coverRangeInRoom:(NSString *)roomId low:(int64_t)low high:(int64_t)high topBefore:(MXSQLiteEventRow *)topBefore
+- (void)coverRangeInRoom:(NSString *)roomId space:(NSString *)space low:(int64_t)low high:(int64_t)high topBefore:(MXSQLiteEventRow *)topBefore
 {
-    MXSQLiteHoleSet *set = [self holeSetForWriteInRoom:roomId space:kMainSpace];
+    MXSQLiteHoleSet *set = [self holeSetForWriteInRoom:roomId space:space];
     NSArray *before = set.holes;
     NSString *lowToken = MXSQLiteTokenForOrder(low), *highToken = MXSQLiteTokenForOrder(high);
     BOOL overlaps = NO;
@@ -1465,7 +1609,7 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
                       forwardToken:topBefore ? MXSQLiteTokenForOrder(edge) : nil];
         [set addHoleWithLowerOrder:high upperOrder:MXRoomHoleOpenEnd backwardToken:nil forwardToken:highToken];
     }
-    [self installHoleSet:set before:before space:kMainSpace roomId:roomId];
+    [self installHoleSet:set before:before space:space roomId:roomId];
 }
 
 - (void)insertContext:(MXEventContext *)context inRoom:(NSString *)roomId
@@ -1482,7 +1626,7 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
     {
         if (!event.eventId.length) continue;
         MXSQLiteEventRow *row;
-        NSString *txnId = [self insertHistoryEvent:event roomId:roomId direction:MXTimelineDirectionBackwards row:&row];
+        NSString *txnId = [self insertHistoryEvent:event roomId:roomId direction:MXTimelineDirectionBackwards threadOnly:NO row:&row];
         if (txnId) [txnIds addObject:txnId];
         if (!row.exactOrder) continue;
         low = MIN(low, row.ord);
@@ -1490,7 +1634,15 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
     }
     if (low <= high)
     {
-        [self coverRangeInRoom:roomId low:low high:high topBefore:topBefore];
+        [self coverRangeInRoom:roomId space:kMainSpace low:low high:high topBefore:topBefore];
+        NSString *lowToken = MXSQLiteTokenForOrder(low), *highToken = MXSQLiteTokenForOrder(high);
+        for (NSString *threadSpace in [self knownThreadSpacesInRoom:roomId layers:_layers])
+        {
+            MXSQLiteHoleSet *tSet = [self holeSetForWriteInRoom:roomId space:threadSpace];
+            NSArray *tBefore = tSet.holes;
+            [tSet fillFromOrder:low toOrder:high lowToken:lowToken highToken:highToken];
+            [self installHoleSet:tSet before:tBefore space:threadSpace roomId:roomId];
+        }
     }
     [_lock unlock];
     if (txnIds.count) [self consumeOutgoingForTransactionIds:txnIds roomId:roomId];
@@ -1500,15 +1652,27 @@ static NSString *MXSQLiteTokenForOrder(int64_t order)
 {
     if (!event.eventId.length || !roomId.length || !event.hasTrscOrder) return NO;
     [_lock lock];
-    if ([self rowWithEventId:event.eventId inRoom:roomId])
+    MXSQLiteEventRow *existing = [self rowWithEventId:event.eventId inRoom:roomId];
+    if (existing && !(existing.flags & MXSQLiteEventFlagThreadOnly))
     {
         [_lock unlock];
         return NO;
     }
     MXSQLiteEventRow *topBefore = [self topRowInRoom:roomId space:kMainSpace belowOrder:INT64_MAX layers:_layers];
+    MXSQLiteEventRow *threadTopBefore = event.threadId.length
+        ? [self topRowInRoom:roomId space:event.threadId belowOrder:INT64_MAX layers:_layers]
+        : nil;
+    if (topBefore && (!threadTopBefore || topBefore.ord > threadTopBefore.ord))
+    {
+        threadTopBefore = topBefore;
+    }
     MXSQLiteEventRow *row;
-    NSString *txnId = [self insertEvent:event roomId:roomId direction:MXTimelineDirectionForwards row:&row];
-    [self coverRangeInRoom:roomId low:row.ord high:row.ord topBefore:topBefore];
+    NSString *txnId = [self insertEvent:event roomId:roomId direction:MXTimelineDirectionForwards threadOnly:NO row:&row];
+    [self coverRangeInRoom:roomId space:kMainSpace low:row.ord high:row.ord topBefore:topBefore];
+    if (row.threadId.length)
+    {
+        [self coverRangeInRoom:roomId space:row.threadId low:row.ord high:row.ord topBefore:threadTopBefore];
+    }
     [_lock unlock];
     if (txnId) [self consumeOutgoingForTransactionIds:@[txnId] roomId:roomId];
     return YES;

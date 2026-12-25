@@ -712,4 +712,165 @@ final class MXSQLiteEventStoreTests: XCTestCase {
         }
         XCTAssertEqual(seen, ["$e5", "$e4", "$e3", "$e2", "$e1"])
     }
+
+    func testLimitedSyncPropagatesHoleToKnownThreadAndRoomPageClosesIt() throws {
+        let store = try openStore()
+        defer { store.close() }
+
+        let rootId = "$root"
+        let initial = [
+            event(1, id: rootId),
+            event(5, id: "$r5", thread: rootId),
+            event(10, id: "$m10"),
+        ]
+        store.noteSyncTimeline(inRoom: room, firstEvent: initial.first, limited: false, prevBatch: nil)
+        for item in initial {
+            store.storeEvent(forRoom: room, event: item, direction: .forwards)
+        }
+        XCTAssertEqual(holes(store), [])
+        XCTAssertEqual(holes(store, thread: rootId), [])
+
+        // После долгого перерыва limited-синк приносит только хвост от `ord = 60`:
+        // пропуск `(10, 60)` должен появиться и в основной ленте, и в известной ветке.
+        sync(store, [60, 61], limited: true)
+        XCTAssertEqual(holes(store), [[10, 60]])
+        XCTAssertEqual(holes(store, thread: rootId), [[10, 60]])
+
+        // Догрузка дыры основной ленты закрывает перекрывающийся участок и в ветке.
+        let roomHole = try XCTUnwrap(store.holes(inRoom: room, thread: nil).first)
+        store.applyPage(page([event(30, id: "$r30", thread: rootId)], end: nil), to: roomHole, direction: .backwards)
+        XCTAssertEqual(holes(store), [])
+        XCTAssertEqual(holes(store, thread: rootId), [])
+    }
+
+    func testThreadLoadedEventsDoNotAdvanceRoomEdgeOrHideRoomGap() throws {
+        let store = try openStore()
+        defer { store.close() }
+
+        let rootId = "$root"
+        let initial = [
+            event(1, id: rootId),
+            event(5, id: "$r5", thread: rootId),
+            event(10, id: "$m10"),
+        ]
+        store.noteSyncTimeline(inRoom: room, firstEvent: initial.first, limited: false, prevBatch: nil)
+        for item in initial {
+            store.storeEvent(forRoom: room, event: item, direction: .forwards)
+        }
+
+        // Ветка догрузила ответ `ord = 40` до того, как комната синхронизировалась.
+        let openThreadHole = MXRoomHole(
+            roomId: room,
+            threadId: rootId,
+            lowerOrder: 10,
+            upperOrder: MXRoomHoleOpenEnd,
+            backwardToken: nil,
+            forwardToken: "10",
+            retryBlocked: false
+        )
+        store.applyPage(page([event(40, id: "$r40", thread: rootId)], end: "40"), to: openThreadHole, direction: .forwards)
+
+        // Очередной limited-синк начинается с `ord = 60`:
+        // - основная лента обязана получить полный пропуск `(10, 60)`, не опираясь на `$r40`;
+        // - сама ветка уже дочитала до `40`, поэтому её пропуск — `(40, 60)`.
+        sync(store, [60, 61], limited: true)
+        XCTAssertEqual(holes(store), [[10, 60]])
+        XCTAssertEqual(holes(store, thread: rootId), [[40, 60]])
+    }
+
+    func testLimitedSyncStartingAtThreadLoadedEventCreatesRoomAndOtherThreadHolesOnly() throws {
+        let store = try openStore()
+        defer { store.close() }
+
+        let rootA = "$rootA"
+        let rootB = "$rootB"
+        let initial = [
+            event(1, id: rootA),
+            event(2, id: rootB),
+            event(5, id: "$a5", thread: rootA),
+            event(6, id: "$b6", thread: rootB),
+            event(10, id: "$m10"),
+        ]
+        store.noteSyncTimeline(inRoom: room, firstEvent: initial.first, limited: false, prevBatch: nil)
+        for item in initial {
+            store.storeEvent(forRoom: room, event: item, direction: .forwards)
+        }
+
+        // Ветка A загрузила свой ответ `$a40` раньше синка комнаты.
+        let reply40 = event(40, id: "$a40", thread: rootA)
+        let threadAHole = MXRoomHole(
+            roomId: room,
+            threadId: rootA,
+            lowerOrder: 10,
+            upperOrder: MXRoomHoleOpenEnd,
+            backwardToken: nil,
+            forwardToken: "10",
+            retryBlocked: false
+        )
+        store.applyPage(page([reply40], end: "40"), to: threadAHole, direction: .forwards)
+
+        // Limited-синк начинается ровно с `$a40`:
+        // комната и ветка B должны получить пропуск `(10, 40)`, а ветка A — нет.
+        store.noteSyncTimeline(inRoom: room, firstEvent: reply40, limited: true, prevBatch: "pb")
+        store.storeEvent(forRoom: room, event: reply40, direction: .forwards)
+        store.storeEvent(forRoom: room, event: event(41, id: "$m41"), direction: .forwards)
+
+        XCTAssertEqual(holes(store), [[10, 40]])
+        XCTAssertEqual(holes(store, thread: rootB), [[10, 40]])
+        XCTAssertEqual(holes(store, thread: rootA), [])
+    }
+
+    func testDetachedPushOlderThanThreadLoadedReplyCreatesHolesOnBothSides() throws {
+        let store = try openStore()
+        defer { store.close() }
+
+        let rootId = "$root"
+        let initial = [
+            event(1, id: rootId),
+            event(5, id: "$r5", thread: rootId),
+            event(10, id: "$m10"),
+        ]
+        store.noteSyncTimeline(inRoom: room, firstEvent: initial.first, limited: false, prevBatch: nil)
+        for item in initial {
+            store.storeEvent(forRoom: room, event: item, direction: .forwards)
+        }
+
+        // Ветка загрузила ответ `ord = 40`.
+        let threadHole = MXRoomHole(
+            roomId: room,
+            threadId: rootId,
+            lowerOrder: 10,
+            upperOrder: MXRoomHoleOpenEnd,
+            backwardToken: nil,
+            forwardToken: "10",
+            retryBlocked: false
+        )
+        store.applyPage(page([event(40, id: "$r40", thread: rootId)], end: "40"), to: threadHole, direction: .forwards)
+
+        // Пуш приносит событие комнаты `ord = 30` (старше `$r40`, но выше края комнаты `10`):
+        // основная лента должна получить дыры с обеих сторон `(10, 30)` и `(30, OpenEnd)`.
+        XCTAssertTrue(store.insertDetachedEvent(event(30, id: "$p30"), inRoom: room))
+        XCTAssertEqual(holes(store), [[10, 30], [30, MXRoomHoleOpenEnd]])
+    }
+
+    func testDetachedPushInThreadCreatesHolesInRoomAndThread() throws {
+        let store = try openStore()
+        defer { store.close() }
+
+        let rootId = "$root"
+        let initial = [
+            event(1, id: rootId),
+            event(5, id: "$r5", thread: rootId),
+            event(10, id: "$m10"),
+        ]
+        store.noteSyncTimeline(inRoom: room, firstEvent: initial.first, limited: false, prevBatch: nil)
+        for item in initial {
+            store.storeEvent(forRoom: room, event: item, direction: .forwards)
+        }
+
+        // Пуш приносит ответ в ветку на `ord = 50`: дыры вокруг `50` ставятся и в комнате, и в ветке.
+        XCTAssertTrue(store.insertDetachedEvent(event(50, id: "$p50", thread: rootId), inRoom: room))
+        XCTAssertEqual(holes(store), [[10, 50], [50, MXRoomHoleOpenEnd]])
+        XCTAssertEqual(holes(store, thread: rootId), [[10, 50], [50, MXRoomHoleOpenEnd]])
+    }
 }
