@@ -305,7 +305,8 @@ static BOOL MXFileStoreSyncPath(NSURL *url, NSError **error);
                 [self loadUsers];
                 [self loadGroups];
                 [self loadUnreadRooms];
-                taskProfile.units = self.roomSummaryStore.countOfRooms;
+                // countOfRooms ждёт главный поток, а тот при закрытии хранилища ждёт эту очередь.
+                // Поэтому при предзагрузке измеряем только время.
                 [MXSDKOptions.sharedInstance.profiler stopMeasuringTaskWithProfile:taskProfile];
                 MXLogDebug(@"[MXFileStore] Data loaded from files in %.0fms", taskProfile.duration * 1000);
             }
