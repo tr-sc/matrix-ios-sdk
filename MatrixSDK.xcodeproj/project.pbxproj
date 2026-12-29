@@ -23,6 +23,7 @@
 		06E63D1375C0436142CFD737 /* MXSQLiteMetaStore.h in Headers */ = {isa = PBXBuildFile; fileRef = 6F353AE3FC91BB4AF7077272 /* MXSQLiteMetaStore.h */; };
 		0722ADEE72A2F04DA7F98B9A /* MXSQLiteHoleSet.m in Sources */ = {isa = PBXBuildFile; fileRef = 51DFA1C45CB020A96967CE6B /* MXSQLiteHoleSet.m */; };
 		0C71AA36B871A2B4190A23A9 /* MXPushEventEnvelope.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9C45DE0F2F0C6C58A0FBCC7 /* MXPushEventEnvelope.swift */; };
+		0D7775011D1D8A36EAD0D932 /* TrscSearchHistoryBackfill.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18ED38D2C235D2BCE8C15AB1 /* TrscSearchHistoryBackfill.swift */; };
 		0F0CF6262A2B60B794E471D0 /* MXSQLiteCoding.m in Sources */ = {isa = PBXBuildFile; fileRef = 175A5AD61AC70FC841141368 /* MXSQLiteCoding.m */; };
 		0F334BAD07402817EA7285D6 /* MXSQLiteDatabaseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF90CF4A70FE9A81FFB60C53 /* MXSQLiteDatabaseTests.swift */; };
 		109B02E4C5011398AADAC9E4 /* MXSQLiteStoreComponent.m in Sources */ = {isa = PBXBuildFile; fileRef = 69CE0B63E0E459CDED7FE203 /* MXSQLiteStoreComponent.m */; };
@@ -73,6 +74,7 @@
 		18C26C54273C16C800805154 /* MXEventContentPollStart.h in Headers */ = {isa = PBXBuildFile; fileRef = 18C26C51273C16C700805154 /* MXEventContentPollStart.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		18C26C55273C16C800805154 /* MXEventContentPollStart.m in Sources */ = {isa = PBXBuildFile; fileRef = 18C26C52273C16C700805154 /* MXEventContentPollStart.m */; };
 		18C26C56273C16C800805154 /* MXEventContentPollStart.m in Sources */ = {isa = PBXBuildFile; fileRef = 18C26C52273C16C700805154 /* MXEventContentPollStart.m */; };
+		1A81CE2BCC6684F5DD6E7521 /* TrscLocalSearchService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1263E8A141CB298F657B3FF /* TrscLocalSearchService.swift */; };
 		1C493494C372A6CC968C97F6 /* MXSQLiteRoomRegistry.m in Sources */ = {isa = PBXBuildFile; fileRef = EAD6AC43C0A964D8E42A63FD /* MXSQLiteRoomRegistry.m */; };
 		1E5460AC2C8EDAC57E869CF4 /* MXTimelineStore.h in Headers */ = {isa = PBXBuildFile; fileRef = DBB24E1CB7BAE34097079450 /* MXTimelineStore.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		1E6C553B2EF071B4001C9EF5 /* MXAuthMetadata.h in Headers */ = {isa = PBXBuildFile; fileRef = 1E6C55392EF071B4001C9EF5 /* MXAuthMetadata.h */; settings = {ATTRIBUTES = (Public, ); }; };
@@ -83,6 +85,7 @@
 		1E6C55412EF5C105001C9EF5 /* MXWellKnown_Private.h in Headers */ = {isa = PBXBuildFile; fileRef = 1E6C553F2EF5C0FA001C9EF5 /* MXWellKnown_Private.h */; };
 		27F36A036E317D240E650885 /* MXSQLiteSessionStore.h in Headers */ = {isa = PBXBuildFile; fileRef = 40AB49D1746304ED25B713F1 /* MXSQLiteSessionStore.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		2B6513D5A6F1D2ABBF2EC18D /* MXSQLiteSessionStore.h in Headers */ = {isa = PBXBuildFile; fileRef = 40AB49D1746304ED25B713F1 /* MXSQLiteSessionStore.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		2DCE729FC3FD0FF1414D4058 /* TrscLocalSearchService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1263E8A141CB298F657B3FF /* TrscLocalSearchService.swift */; };
 		2DF67F98497A59A982A338D0 /* TrscLocalSearchActivityGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF0E2EE0C02A7FA127406EC7 /* TrscLocalSearchActivityGate.swift */; };
 		2E638200211361A0F35930C9 /* MXTrscChannelsSyncDelegate.h in Headers */ = {isa = PBXBuildFile; fileRef = 36C98572071CAF150B2B670F /* MXTrscChannelsSyncDelegate.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		2F477EC6A8D072F3C54F7CEB /* MXSQLiteDatabaseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF90CF4A70FE9A81FFB60C53 /* MXSQLiteDatabaseTests.swift */; };
@@ -663,6 +666,7 @@
 		4008D996E2C959F588AB5A84 /* MXSQLiteLegacyImport.m in Sources */ = {isa = PBXBuildFile; fileRef = F03A5353F3B1966EE063949E /* MXSQLiteLegacyImport.m */; };
 		40F35CDFB7558198DCA6F028 /* MXSQLiteCoding.h in Headers */ = {isa = PBXBuildFile; fileRef = 3C011E57112AA66550340BD4 /* MXSQLiteCoding.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		41D090DF31A7EB48174AAC83 /* MXSQLiteStoreComponents.h in Headers */ = {isa = PBXBuildFile; fileRef = 3DA9DDB676EB89243389349B /* MXSQLiteStoreComponents.h */; };
+		4A43DFEBF51CA286D6601D61 /* TrscSearchServerMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68D8A26A75E0279E45673BFF /* TrscSearchServerMedia.swift */; };
 		4A6E8C7918B5CAAC07779011 /* TrscLocalSearchEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F067A624746BCDCF55A4D9D /* TrscLocalSearchEngine.swift */; };
 		4CEA5274BC92732671C6F47B /* MXSQLiteLegacyImport.h in Headers */ = {isa = PBXBuildFile; fileRef = 79790E0BB3675900693670D8 /* MXSQLiteLegacyImport.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		4DEFD035624CF04AD185694D /* MXSQLiteRoomRegistry.m in Sources */ = {isa = PBXBuildFile; fileRef = EAD6AC43C0A964D8E42A63FD /* MXSQLiteRoomRegistry.m */; };
@@ -744,7 +748,9 @@
 		9274AFE81EE580240009BEB6 /* MXCallKitAdapter.h in Headers */ = {isa = PBXBuildFile; fileRef = 9274AFE61EE580240009BEB6 /* MXCallKitAdapter.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		9274AFE91EE580240009BEB6 /* MXCallKitAdapter.m in Sources */ = {isa = PBXBuildFile; fileRef = 9274AFE71EE580240009BEB6 /* MXCallKitAdapter.m */; };
 		941A7A245BA6261CF587E61A /* MXSQLiteCoding.h in Headers */ = {isa = PBXBuildFile; fileRef = 3C011E57112AA66550340BD4 /* MXSQLiteCoding.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		953E3A316E0C12A030B851A3 /* TrscUploadsService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 19E76E2C50A400D145900AF6 /* TrscUploadsService.swift */; };
 		97AEEC9588641A126E8A730F /* MXSQLitePendingBatch.m in Sources */ = {isa = PBXBuildFile; fileRef = F65B603416841B20F5CDB617 /* MXSQLitePendingBatch.m */; };
+		98BA55C62D1B9F9C98F6E815 /* TrscSearchServerMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68D8A26A75E0279E45673BFF /* TrscSearchServerMedia.swift */; };
 		9B434D497EEA8ABB7C0D0D18 /* MXSQLiteReceiptStore.m in Sources */ = {isa = PBXBuildFile; fileRef = 694A217EE870B41156BDF18C /* MXSQLiteReceiptStore.m */; };
 		9C591443A66A43D861E80278 /* TrscClearEventStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52A2C190B38865F913E09EAE /* TrscClearEventStorage.swift */; };
 		9CC302D9F75826C059EFE29B /* MXSQLiteEventStore.m in Sources */ = {isa = PBXBuildFile; fileRef = D2C7659B1FAB544F6B4EC381 /* MXSQLiteEventStore.m */; };
@@ -799,7 +805,9 @@
 		A8EA2E629D8938A0062EB82B /* MXSlidingSync.h in Headers */ = {isa = PBXBuildFile; fileRef = 1475A2B4A62A8F306260E6FD /* MXSlidingSync.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		A9F2FA7A9E52B1689B085FAB /* TrscLocalSearchSQLQuery.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1693B4B131D5331B930BD7C /* TrscLocalSearchSQLQuery.swift */; };
 		AB316F1C253D2204B16C335F /* MXSQLiteStateStore.h in Headers */ = {isa = PBXBuildFile; fileRef = 4A206DDAF0DE9D19A25F95B6 /* MXSQLiteStateStore.h */; };
+		ACBE3C616F5DD89114B90210 /* TrscSearchHistoryBackfill.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18ED38D2C235D2BCE8C15AB1 /* TrscSearchHistoryBackfill.swift */; };
 		AD15FFA9D44D59143A298699 /* MXSQLitePushEventTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BF5953A986C5EF258F71E39 /* MXSQLitePushEventTests.swift */; };
+		AD31BDF050E8F973372C0FF4 /* TrscUploadsService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 19E76E2C50A400D145900AF6 /* TrscUploadsService.swift */; };
 		AD8181A89C1817E07C03DD98 /* MXPushEventEnvelope.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9C45DE0F2F0C6C58A0FBCC7 /* MXPushEventEnvelope.swift */; };
 		AF253E9C63B7263C0A837B67 /* MXSQLiteEventsEnumerator.m in Sources */ = {isa = PBXBuildFile; fileRef = 796569F427F9AB342F911104 /* MXSQLiteEventsEnumerator.m */; };
 		B08BCEFBC33D459C387933A8 /* MXSQLiteRoomSummaryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22F64DCB5D55A9185F101329 /* MXSQLiteRoomSummaryStore.swift */; };
@@ -2179,7 +2187,9 @@
 		18C26C4C273C0E9A00805154 /* MXPollAggregatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MXPollAggregatorTests.swift; sourceTree = "<group>"; };
 		18C26C51273C16C700805154 /* MXEventContentPollStart.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MXEventContentPollStart.h; sourceTree = "<group>"; };
 		18C26C52273C16C700805154 /* MXEventContentPollStart.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = MXEventContentPollStart.m; sourceTree = "<group>"; };
+		18ED38D2C235D2BCE8C15AB1 /* TrscSearchHistoryBackfill.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TrscSearchHistoryBackfill.swift; sourceTree = "<group>"; };
 		1978CC88D8CFFC6B09EC9BD6 /* MXTrscStoreMetrics.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = MXTrscStoreMetrics.m; sourceTree = "<group>"; };
+		19E76E2C50A400D145900AF6 /* TrscUploadsService.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TrscUploadsService.swift; sourceTree = "<group>"; };
 		1D18B4F281A93ADB785B4800 /* Pods-MatrixSDKTests-iOS.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-MatrixSDKTests-iOS.release.xcconfig"; path = "Target Support Files/Pods-MatrixSDKTests-iOS/Pods-MatrixSDKTests-iOS.release.xcconfig"; sourceTree = "<group>"; };
 		1E6C55392EF071B4001C9EF5 /* MXAuthMetadata.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = MXAuthMetadata.h; sourceTree = "<group>"; };
 		1E6C553A2EF071B4001C9EF5 /* MXAuthMetadata.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = MXAuthMetadata.m; sourceTree = "<group>"; };
@@ -2660,6 +2670,7 @@
 		66836AB627CFA17200515780 /* MXLiveEventListener.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = MXLiveEventListener.swift; sourceTree = "<group>"; };
 		66AC9D21278CE626002E9B8F /* MXRefreshTokenData.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MXRefreshTokenData.h; sourceTree = "<group>"; };
 		66AC9D22278CE626002E9B8F /* MXRefreshTokenData.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = MXRefreshTokenData.m; sourceTree = "<group>"; };
+		68D8A26A75E0279E45673BFF /* TrscSearchServerMedia.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TrscSearchServerMedia.swift; sourceTree = "<group>"; };
 		694A217EE870B41156BDF18C /* MXSQLiteReceiptStore.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = MXSQLiteReceiptStore.m; sourceTree = "<group>"; };
 		69CE0B63E0E459CDED7FE203 /* MXSQLiteStoreComponent.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = MXSQLiteStoreComponent.m; sourceTree = "<group>"; };
 		6B65C8F8759926F01C0453AA /* Pods_MatrixSDKTests_iOS.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Pods_MatrixSDKTests_iOS.framework; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -2864,6 +2875,7 @@
 		B33E04D34BA2FAD4452A3BF0 /* MXSQLiteKeyProvider.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = MXSQLiteKeyProvider.h; sourceTree = "<group>"; };
 		BBA177994A1427136370247C /* MXEvent+TrscOrder.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = "MXEvent+TrscOrder.m"; sourceTree = "<group>"; };
 		C032E252A49964DC183415BD /* MXSQLiteOverlay.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = MXSQLiteOverlay.m; sourceTree = "<group>"; };
+		C1263E8A141CB298F657B3FF /* TrscLocalSearchService.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TrscLocalSearchService.swift; sourceTree = "<group>"; };
 		C1C90133110B7D5BE1AD64C1 /* MXSQLiteRoomRegistry.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = MXSQLiteRoomRegistry.h; sourceTree = "<group>"; };
 		C5BACE82E8156700668D74E1 /* MXTrscStoreMetrics.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = MXTrscStoreMetrics.h; sourceTree = "<group>"; };
 		C602B58B1F2268F700B67D87 /* MXRoom.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = MXRoom.swift; sourceTree = "<group>"; };
@@ -3339,6 +3351,10 @@
 				0D44035F702438808FF08DD3 /* TrscLocalSearchExtraction.swift */,
 				0400A280D5A696D2EFF17E10 /* TrscLocalSearchModels.swift */,
 				96890F089C85B50048A00B5E /* TrscLocalSearchPersistence.swift */,
+				C1263E8A141CB298F657B3FF /* TrscLocalSearchService.swift */,
+				18ED38D2C235D2BCE8C15AB1 /* TrscSearchHistoryBackfill.swift */,
+				68D8A26A75E0279E45673BFF /* TrscSearchServerMedia.swift */,
+				19E76E2C50A400D145900AF6 /* TrscUploadsService.swift */,
 				E1693B4B131D5331B930BD7C /* TrscLocalSearchSQLQuery.swift */,
 				AF0E2EE0C02A7FA127406EC7 /* TrscLocalSearchActivityGate.swift */,
 			);
@@ -7524,6 +7540,10 @@
 				BC1392173BBB1D0BA6B4ADBA /* TrscLocalSearchExtraction.swift in Sources */,
 				DF9105A785662E99F3897EDE /* TrscLocalSearchModels.swift in Sources */,
 				A7DE6B8D1FDC9C943CC2468D /* TrscLocalSearchPersistence.swift in Sources */,
+				2DCE729FC3FD0FF1414D4058 /* TrscLocalSearchService.swift in Sources */,
+				0D7775011D1D8A36EAD0D932 /* TrscSearchHistoryBackfill.swift in Sources */,
+				98BA55C62D1B9F9C98F6E815 /* TrscSearchServerMedia.swift in Sources */,
+				953E3A316E0C12A030B851A3 /* TrscUploadsService.swift in Sources */,
 				A4A9A14D8620BC61BB287B39 /* TrscLocalSearchSQLQuery.swift in Sources */,
 				CE1F5635E77B6447D468DDE9 /* TrscLocalSearchActivityGate.swift in Sources */,
 			);
@@ -8196,6 +8216,10 @@
 				790AB9B1B9A4608A8A9A04E7 /* TrscLocalSearchExtraction.swift in Sources */,
 				5A0291481F6A9B954D165D5B /* TrscLocalSearchModels.swift in Sources */,
 				33C4F9AF9A07683C6F56C54F /* TrscLocalSearchPersistence.swift in Sources */,
+				1A81CE2BCC6684F5DD6E7521 /* TrscLocalSearchService.swift in Sources */,
+				ACBE3C616F5DD89114B90210 /* TrscSearchHistoryBackfill.swift in Sources */,
+				4A43DFEBF51CA286D6601D61 /* TrscSearchServerMedia.swift in Sources */,
+				AD31BDF050E8F973372C0FF4 /* TrscUploadsService.swift in Sources */,
 				A9F2FA7A9E52B1689B085FAB /* TrscLocalSearchSQLQuery.swift in Sources */,
 				2DF67F98497A59A982A338D0 /* TrscLocalSearchActivityGate.swift in Sources */,
 			);
