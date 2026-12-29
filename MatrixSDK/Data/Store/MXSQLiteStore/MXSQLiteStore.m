@@ -491,7 +491,7 @@ NSInteger const MXSQLiteExtensionBusyTimeoutMilliseconds = 1000;
         return [MXSQLiteSchema prepareConnection:connection
                                    targetVersion:MXSQLiteSchema.currentVersion
                                       statements:MXSQLiteSchema.statements
-                                      migrations:@{}
+                                      migrations:MXSQLiteSchema.migrations
                                          outcome:&outcome
                                            error:blockError];
     } error:error];

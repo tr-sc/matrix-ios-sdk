@@ -12,7 +12,91 @@
 
 + (int32_t)currentVersion
 {
-    return 1;
+    return 2;
+}
+
++ (NSArray<NSString *> *)searchSchemaStatements
+{
+    static NSArray<NSString *> *statements;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wobjc-string-concatenation"
+        statements = @[
+            @"CREATE TABLE IF NOT EXISTS trsc_search ("
+             "event_id TEXT PRIMARY KEY, "
+             "rid INTEGER NOT NULL, "
+             "room_id TEXT NOT NULL, "
+             "ts INTEGER NOT NULL, "
+             "sender TEXT, "
+             "msg_type TEXT NOT NULL, "
+             "body TEXT NOT NULL, "
+             "norm_body TEXT NOT NULL, "
+             "media_url TEXT, "
+             "file_name TEXT, "
+             "expires_at INTEGER, "
+             "edit_ts INTEGER, "
+             "edit_event_id TEXT, "
+             "original_body TEXT, "
+             "original_norm_body TEXT, "
+             "original_msg_type TEXT, "
+             "original_media_url TEXT, "
+             "original_file_name TEXT, "
+             "byte_size INTEGER, "
+             "duration_ms INTEGER, "
+             "is_voice INTEGER NOT NULL DEFAULT 0, "
+             "is_audio INTEGER NOT NULL DEFAULT 0, "
+             "attachment_url TEXT, "
+             "mime_type TEXT, "
+             "is_history INTEGER NOT NULL DEFAULT 0)",
+            @"CREATE INDEX IF NOT EXISTS trsc_search_rid ON trsc_search(rid, ts)",
+            @"CREATE INDEX IF NOT EXISTS trsc_search_ts ON trsc_search(ts)",
+            @"CREATE INDEX IF NOT EXISTS trsc_search_type ON trsc_search(msg_type, ts)",
+
+            @"CREATE TABLE IF NOT EXISTS trsc_search_history ("
+             "rid INTEGER PRIMARY KEY, "
+             "room_id TEXT NOT NULL, "
+             "token TEXT, "
+             "reached_start INTEGER NOT NULL DEFAULT 0, "
+             "is_full INTEGER NOT NULL DEFAULT 0, "
+             "touched INTEGER NOT NULL DEFAULT 0)",
+
+            @"CREATE TABLE IF NOT EXISTS trsc_search_deleted ("
+             "event_id TEXT PRIMARY KEY, "
+             "rid INTEGER NOT NULL, "
+             "room_id TEXT NOT NULL)",
+
+            @"CREATE TABLE IF NOT EXISTS trsc_search_meta (key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID",
+
+            @"CREATE TABLE IF NOT EXISTS trsc_search_pending ("
+             "event_id TEXT PRIMARY KEY, "
+             "rid INTEGER NOT NULL, "
+             "room_id TEXT NOT NULL, "
+             "ts INTEGER NOT NULL)",
+        ];
+#pragma clang diagnostic pop
+    });
+    return statements;
+}
+
++ (NSDictionary<NSNumber *, id> *)migrations
+{
+    static NSDictionary<NSNumber *, id> *migrations;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        MXSQLiteMigrationStep step = ^BOOL(MXSQLiteConnection *connection, NSError **error) {
+            for (NSString *statement in self.searchSchemaStatements)
+            {
+                if (![connection execute:statement error:error])
+                {
+                    return NO;
+                }
+            }
+            return YES;
+        };
+        migrations = @{@(1): step};
+    });
+    return migrations;
 }
 
 + (NSArray<NSString *> *)statements
@@ -23,7 +107,7 @@
         // Длинные CREATE TABLE склеены из строк по колонкам, чтобы рядом стоял комментарий.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wobjc-string-concatenation"
-        statements = @[
+        NSMutableArray<NSString *> *all = [@[
             // event_stream_token, sync_filter_id, user_account_data, well_known, capabilities, versions,
             // auth_metadata, max_upload_size, is_terms_agreed, server_event_count
             @"CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID",
@@ -116,7 +200,9 @@
              "sender TEXT, ts INTEGER, rid INTEGER NOT NULL) WITHOUT ROWID",
             @"CREATE INDEX reaction_relation_target ON reaction_relation(event_id)",
             @"CREATE INDEX reaction_relation_room ON reaction_relation(rid)",
-        ];
+        ] mutableCopy];
+        [all addObjectsFromArray:self.searchSchemaStatements];
+        statements = [all copy];
 #pragma clang diagnostic pop
     });
     return statements;
@@ -125,7 +211,8 @@
 + (NSArray<NSString *> *)roomScopedTables
 {
     return @[@"event", @"hole", @"redaction_pending", @"room_state", @"room_account_data", @"receipt",
-             @"outgoing", @"summary", @"reaction_count", @"reaction_relation"];
+             @"outgoing", @"summary", @"reaction_count", @"reaction_relation",
+             @"trsc_search", @"trsc_search_history", @"trsc_search_deleted", @"trsc_search_pending"];
 }
 
 + (BOOL)prepareConnection:(MXSQLiteConnection *)connection
