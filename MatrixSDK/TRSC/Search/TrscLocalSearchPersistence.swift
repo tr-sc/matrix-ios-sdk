@@ -22,7 +22,7 @@ protocol TrscLocalSearchPersisting: AnyObject {
 
 struct TrscLocalSearchSnapshot {
     var rows: [String: TrscSearchIndexRow]
-    var tombstones: Set<String>
+    var tombstones: Set<TrscRoomEventKey>
     var historyDepth: [String: TrscSearchHistoryDepth]
     var historyTouched: [String: Int]
     var pending: [String: Set<String>]
@@ -32,7 +32,7 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
 
     private enum Operation {
         case upsert(eventId: String, row: TrscSearchIndexRow)
-        case delete(eventId: String)
+        case delete(eventId: String, roomId: String?)
         case tombstone(eventId: String, roomId: String?)
         case removeEvents(roomId: String, throughTs: Int64)
         case purgeOutside(Set<String>)
@@ -122,8 +122,15 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
         for item in loaded { rows[item.eventId] = item.row }
 
         let tombstones = Set((database.read { connection -> Any? in
-            try? connection.query("SELECT event_id FROM trsc_search_deleted", bind: nil, row: { $0.text(at: 0) })
-        }) as? [String] ?? [])
+            try? connection.query(
+                "SELECT event_id, room_id FROM trsc_search_deleted",
+                bind: nil,
+                row: { statement -> Any? in
+                    guard let eventId = statement.text(at: 0), let roomId = statement.text(at: 1) else { return nil }
+                    return TrscRoomEventKey(roomId: roomId, eventId: eventId)
+                }
+            )
+        }) as? [TrscRoomEventKey] ?? [])
 
         let history: [HistoryRow] = (database.read { connection -> Any? in
             try? connection.query(
@@ -195,7 +202,7 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
     }
 
     func upsert(eventId: String, row: TrscSearchIndexRow) { enqueue(.upsert(eventId: eventId, row: row)) }
-    func delete(eventId: String, roomId: String?) { enqueue(.delete(eventId: eventId)) }
+    func delete(eventId: String, roomId: String?) { enqueue(.delete(eventId: eventId, roomId: roomId)) }
     func addTombstone(eventId: String, roomId: String?) { enqueue(.tombstone(eventId: eventId, roomId: roomId)) }
     func removeEvents(inRoom roomId: String, throughTs: Int64) { enqueue(.removeEvents(roomId: roomId, throughTs: throughTs)) }
     func purgeRoomsOutside(_ keepRoomIds: Set<String>) { enqueue(.purgeOutside(keepRoomIds)) }
@@ -236,13 +243,26 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
         scheduled = false
         lock.unlock()
         guard !operations.isEmpty else { return }
-        write { connection in
+        let written = write { connection in
             for operation in operations {
                 switch operation {
                 case .upsert(let eventId, let row):
                     try Self.upsert(eventId: eventId, row: row, connection: connection)
-                case .delete(let eventId):
-                    try connection.run("DELETE FROM trsc_search WHERE event_id = ?1", bind: { $0.bindText(eventId, at: 1) })
+                case .delete(let eventId, let roomId):
+                    if let roomId {
+                        try connection.run(
+                            "DELETE FROM trsc_search WHERE event_id = ?1 AND room_id = ?2",
+                            bind: { statement in
+                                statement.bindText(eventId, at: 1)
+                                statement.bindText(roomId, at: 2)
+                            }
+                        )
+                    } else {
+                        try connection.run(
+                            "DELETE FROM trsc_search WHERE event_id = ?1",
+                            bind: { $0.bindText(eventId, at: 1) }
+                        )
+                    }
                 case .tombstone(let eventId, let roomId):
                     try Self.insertTombstone(eventId: eventId, roomId: roomId, connection: connection)
                 case .removeEvents(let roomId, let throughTs):
@@ -275,15 +295,45 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
                 }
             }
         }
+        guard !written else { return }
+        lock.lock()
+        pending.insert(contentsOf: operations, at: 0)
+        let shouldSchedule = !scheduled
+        scheduled = true
+        lock.unlock()
+        if shouldSchedule {
+            queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                self?.flushLocked()
+            }
+        }
+    }
+
+    private func flushForRead() -> Bool {
+        queue.sync { self.flushLocked() }
+        lock.lock()
+        let drained = pending.isEmpty
+        lock.unlock()
+        return drained
     }
 
     private static func upsert(eventId: String, row: TrscSearchIndexRow, connection: MXSQLiteConnection) throws {
-        let sql = "INSERT OR REPLACE INTO trsc_search ("
+        let sql = "INSERT INTO trsc_search ("
             + "event_id, rid, room_id, ts, sender, msg_type, body, norm_body, media_url, file_name, expires_at, "
             + "edit_ts, edit_event_id, original_body, original_norm_body, original_msg_type, original_media_url, "
             + "original_file_name, byte_size, duration_ms, is_voice, is_audio, attachment_url, mime_type, is_history) "
             + "VALUES (?1, COALESCE((SELECT rid FROM room WHERE room_id = ?3), 0), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, "
-            + "?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)"
+            + "?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25) "
+            + "ON CONFLICT(event_id) DO UPDATE SET "
+            + "rid = excluded.rid, room_id = excluded.room_id, ts = excluded.ts, sender = excluded.sender, "
+            + "msg_type = excluded.msg_type, body = excluded.body, norm_body = excluded.norm_body, "
+            + "media_url = excluded.media_url, file_name = excluded.file_name, expires_at = excluded.expires_at, "
+            + "edit_ts = excluded.edit_ts, edit_event_id = excluded.edit_event_id, "
+            + "original_body = excluded.original_body, original_norm_body = excluded.original_norm_body, "
+            + "original_msg_type = excluded.original_msg_type, original_media_url = excluded.original_media_url, "
+            + "original_file_name = excluded.original_file_name, byte_size = excluded.byte_size, "
+            + "duration_ms = excluded.duration_ms, is_voice = excluded.is_voice, is_audio = excluded.is_audio, "
+            + "attachment_url = excluded.attachment_url, mime_type = excluded.mime_type, "
+            + "is_history = excluded.is_history"
         try connection.run(sql) { statement in
             statement.bindText(eventId, at: 1)
             statement.bindText(row.roomId, at: 3)
@@ -446,8 +496,7 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
         hiddenBefore: [String: Int64],
         now: Int64
     ) -> TrscLocalSearchPage? {
-        guard let database = database else { return nil }
-        flush()
+        guard let database = database, flushForRead() else { return nil }
         return TrscLocalSearchSQLQuery(database: database, hasFTS: hasFTS).search(
             query: query, kind: kind, joinedRoomIds: joinedRoomIds, limit: limit, offset: offset,
             roomId: roomId, senderId: senderId, hiddenBefore: hiddenBefore, now: now
@@ -462,8 +511,7 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
         hiddenBefore: [String: Int64],
         now: Int64
     ) -> TrscLocalSearchPage? {
-        guard let database = database else { return nil }
-        flush()
+        guard let database = database, flushForRead() else { return nil }
         return TrscLocalSearchSQLQuery(database: database, hasFTS: hasFTS).recent(
             kind: kind, joinedRoomIds: joinedRoomIds, limit: limit, offset: offset,
             hiddenBefore: hiddenBefore, now: now
@@ -478,8 +526,7 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
         hiddenBefore: [String: Int64],
         now: Int64
     ) -> Int? {
-        guard let database = database else { return nil }
-        flush()
+        guard let database = database, flushForRead() else { return nil }
         return TrscLocalSearchSQLQuery(database: database, hasFTS: hasFTS).count(
             query: query, kind: kind, roomId: roomId, senderId: senderId,
             hiddenBefore: hiddenBefore, now: now
@@ -494,8 +541,7 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
         hiddenBefore: [String: Int64],
         now: Int64
     ) -> TrscLocalRoomMatches? {
-        guard let database = database else { return nil }
-        flush()
+        guard let database = database, flushForRead() else { return nil }
         return TrscLocalSearchSQLQuery(database: database, hasFTS: hasFTS).roomMatches(
             roomId: roomId, query: query, sender: sender, limit: limit,
             hiddenBefore: hiddenBefore, now: now
@@ -514,8 +560,9 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
         )
     }
 
-    private func write(_ body: @escaping (MXSQLiteConnection) throws -> Void) {
-        guard let database = database else { return }
+    @discardableResult
+    private func write(_ body: @escaping (MXSQLiteConnection) throws -> Void) -> Bool {
+        guard let database = database else { return false }
         do {
             try withoutActuallyEscaping(body) { escaping in
                 try database.writeSync { connection, errorPointer in
@@ -528,8 +575,10 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
                     }
                 }
             }
+            return true
         } catch {
             MXLog.debug("[TrscLocalSearchPersistence] write failed: \(error)")
+            return false
         }
     }
 }

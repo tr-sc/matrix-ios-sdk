@@ -341,6 +341,11 @@ struct TrscIndexableEvent: Sendable {
     var mimeType: String? = nil
 }
 
+struct TrscRoomEventKey: Hashable, Sendable {
+    let roomId: String
+    let eventId: String
+}
+
 struct TrscSearchIndexRow: Equatable, Sendable {
     var roomId: String
     var originServerTs: Int64
