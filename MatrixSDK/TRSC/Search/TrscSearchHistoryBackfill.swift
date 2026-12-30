@@ -23,7 +23,7 @@ public final class TrscSearchHistoryBackfill {
     private weak var session: MXSession?
     private let onEvent: (Event) -> Void
     private let eventBudget: Int
-    private let generation: Int?
+    private let generation: Int
     private var task: Task<Void, Never>?
     private var operation: MXHTTPOperation?
     private(set) var isRunning = false
@@ -39,7 +39,7 @@ public final class TrscSearchHistoryBackfill {
         self.roomId = roomId
         self.session = session
         self.eventBudget = eventBudget
-        self.generation = generation
+        self.generation = generation ?? session.trscLocalSearchService.currentGeneration
         self.onEvent = onEvent
     }
 
@@ -60,8 +60,7 @@ public final class TrscSearchHistoryBackfill {
     }
 
     private func isCurrent(_ searchIndex: TrscLocalSearchService) -> Bool {
-        guard let generation else { return true }
-        return searchIndex.currentGeneration == generation
+        searchIndex.currentGeneration == generation
     }
 
     private func run() async {
@@ -102,14 +101,17 @@ public final class TrscSearchHistoryBackfill {
             guard isCurrent(searchIndex), !Task.isCancelled else { return }
             failures = 0
             fetched += page.events.count
-            let (indexed, keysMissing) = await index(page.events, session: session, searchIndex: searchIndex)
+            let (indexed, keysMissing, limitReached) = await index(
+                page.events, session: session, searchIndex: searchIndex
+            )
             guard !Task.isCancelled else { return }
             guard isCurrent(searchIndex) else { return }
             MXLog.debug("[TrscSearchHistoryBackfill] room=\(roomId) page=\(page.events.count) indexed=\(indexed) fetched=\(fetched) end=\(page.end != nil) utd=\(undecryptableStreak)")
             if indexed > 0 { onEvent(.progress(indexed: indexed)) }
-            if keysMissing {
-                if let retry = page.start, retry != token {
-                    await searchIndex.saveHistoryDepth(roomId: roomId, token: retry, reachedStart: false)
+            if keysMissing || limitReached {
+                let retryToken = page.start ?? token
+                if limitReached || retryToken != token {
+                    await searchIndex.saveHistoryDepth(roomId: roomId, token: retryToken, reachedStart: false)
                 }
                 return
             }
@@ -158,7 +160,11 @@ public final class TrscSearchHistoryBackfill {
 
     private func fetchPage(session: MXSession, from token: String?) async -> Page? {
         let filter = MXRoomEventFilter()
-        filter.types = [kMXEventTypeStringRoomMessage, kMXEventTypeStringRoomEncrypted]
+        filter.types = [
+            kMXEventTypeStringRoomMessage,
+            kMXEventTypeStringRoomEncrypted,
+            kMXEventTypeStringRoomRedaction,
+        ]
         let roomId = roomId
         return await withCheckedContinuation { (continuation: CheckedContinuation<Page?, Never>) in
             operation = session.matrixRestClient.__messages(
@@ -181,10 +187,16 @@ public final class TrscSearchHistoryBackfill {
         }
     }
 
-    private func index(_ events: [MXEvent], session: MXSession, searchIndex: TrscLocalSearchService) async -> (indexed: Int, keysMissing: Bool) {
+    private func index(
+        _ events: [MXEvent],
+        session: MXSession,
+        searchIndex: TrscLocalSearchService
+    ) async -> (indexed: Int, keysMissing: Bool, limitReached: Bool) {
         var indexed = 0
         var start = 0
-        while start < events.count {
+        var sawUndecryptable = false
+        var limitReached = false
+        while start < events.count, !limitReached {
             if Task.isCancelled || !isCurrent(searchIndex) { break }
             let end = min(start + Self.decryptChunkSize, events.count)
             let chunk = Array(events[start ..< end])
@@ -200,6 +212,7 @@ public final class TrscSearchHistoryBackfill {
                 if Task.isCancelled || !isCurrent(searchIndex) { break }
                 if event.eventType == .roomEncrypted, event.clear == nil {
                     undecryptableStreak += 1
+                    sawUndecryptable = true
                     continue
                 }
                 undecryptableStreak = 0
@@ -215,10 +228,17 @@ public final class TrscSearchHistoryBackfill {
                    let original = session.store?.event(withEventId: targetId, inRoom: indexable.roomId) {
                     guard !original.isRedactedEvent(), original.sender == indexable.senderId else { continue }
                 }
-                if await searchIndex.indexHistory(indexable, ownerUserId: session.myUserId) { indexed += 1 }
+                let attempt = await searchIndex.indexHistoryAttempt(indexable, ownerUserId: session.myUserId)
+                if attempt.indexed { indexed += 1 }
+                if attempt.limitReached {
+                    limitReached = true
+                    break
+                }
             }
-            if undecryptableStreak >= Self.maxUndecryptableStreak { return (indexed, true) }
+            if undecryptableStreak >= Self.maxUndecryptableStreak {
+                return (indexed, true, limitReached)
+            }
         }
-        return (indexed, false)
+        return (indexed, sawUndecryptable, limitReached)
     }
 }
