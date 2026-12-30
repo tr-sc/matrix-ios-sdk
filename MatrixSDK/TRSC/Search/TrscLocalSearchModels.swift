@@ -346,6 +346,11 @@ struct TrscRoomEventKey: Hashable, Sendable {
     let eventId: String
 }
 
+struct TrscHistoryIndexResult: Sendable {
+    let indexed: Bool
+    let limitReached: Bool
+}
+
 struct TrscSearchIndexRow: Equatable, Sendable {
     var roomId: String
     var originServerTs: Int64
@@ -363,6 +368,12 @@ struct TrscSearchIndexRow: Equatable, Sendable {
     var originalMsgType: String?
     var originalMediaUrl: String?
     var originalFileName: String?
+    var originalAttachmentUrl: String?
+    var originalMimeType: String?
+    var originalByteSize: Int64?
+    var originalDurationMs: Int64?
+    var originalIsVoiceAudio: Bool?
+    var originalIsAudioContent: Bool?
     var byteSize: Int64?
     var durationMs: Int64?
     var isVoiceAudio = false

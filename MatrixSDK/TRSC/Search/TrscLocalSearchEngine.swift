@@ -12,7 +12,8 @@ actor TrscLocalSearchEngine {
     private var rows: [String: TrscSearchIndexRow] = [:]
     private var eventIdsByRoom: [String: Set<String>] = [:]
     private var redactedEventIds: Set<TrscRoomEventKey> = []
-    private var deferredEdits: [TrscRoomEventKey: TrscIndexableEvent] = [:]
+    private var deferredEdits: [TrscRoomEventKey: [String: TrscIndexableEvent]] = [:]
+    private var lastIndexLimitReached = false
     private var editTargetByEventId: [String: String] = [:]
     private var ownerUserId: String?
     private var historyDepth: [String: TrscSearchHistoryDepth] = [:]
@@ -21,6 +22,8 @@ actor TrscLocalSearchEngine {
     private var hiddenBefore: [String: Int64] = [:]
     private var roomRowLimit: Int?
     private var totalRowLimit: Int?
+    private var historyRoomRowLimit = TrscLocalSearchEngine.historyRowsPerRoom
+    private var historyTotalRowLimit = TrscLocalSearchEngine.historyRowsTotal
     private let persistence: TrscLocalSearchPersisting?
 
     init(persistence: TrscLocalSearchPersisting?) {
@@ -79,6 +82,11 @@ actor TrscLocalSearchEngine {
         enforceTotalLimit()
     }
 
+    func setHistoryLimits(room: Int, total: Int) {
+        historyRoomRowLimit = max(0, room)
+        historyTotalRowLimit = max(0, total)
+    }
+
     var count: Int { rows.count }
 
     func clear(ifOwnedBy expectedOwner: String? = nil) {
@@ -110,6 +118,7 @@ actor TrscLocalSearchEngine {
 
     @discardableResult
     func index(_ event: TrscIndexableEvent, history: Bool = false, ownerUserId expectedOwner: String? = nil) -> Bool {
+        lastIndexLimitReached = false
         if let expectedOwner, ownerUserId != expectedOwner { return false }
         guard TrscLocalSearchTypes.indexedMsgTypes.contains(event.msgType) else { return false }
         let body = event.body.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -125,6 +134,13 @@ actor TrscLocalSearchEngine {
 
         let existing = rows[targetId]
         let now = Int64(clamping: TrscSearchRetention.nowMs())
+        if event.replacesEventId == nil, history, existing == nil {
+            let historyRows = rows.values.filter { $0.roomId == event.roomId && $0.isHistory }.count
+            if historyRows >= historyRoomRowLimit {
+                lastIndexLimitReached = true
+                return false
+            }
+        }
         var row: TrscSearchIndexRow
 
         if event.replacesEventId != nil {
@@ -150,6 +166,12 @@ actor TrscLocalSearchEngine {
             edited.originalMsgType = event.msgType
             edited.originalMediaUrl = event.mediaUrl
             edited.originalFileName = event.fileName
+            edited.originalAttachmentUrl = event.attachmentUrl
+            edited.originalMimeType = event.mimeType
+            edited.originalByteSize = event.byteSize
+            edited.originalDurationMs = event.durationMs
+            edited.originalIsVoiceAudio = event.isVoiceAudio
+            edited.originalIsAudioContent = event.isAudioContent
             edited.byteSize = edited.byteSize ?? event.byteSize
             edited.durationMs = edited.durationMs ?? event.durationMs
             edited.isVoiceAudio = edited.isVoiceAudio || event.isVoiceAudio
@@ -182,7 +204,8 @@ actor TrscLocalSearchEngine {
         }
 
         if event.replacesEventId == nil,
-           let deferred = deferredEdits.removeValue(forKey: targetKey),
+           let deferredForTarget = deferredEdits.removeValue(forKey: targetKey),
+           let deferred = deferredForTarget[row.senderId],
            let edited = editedRow(deferred, existing: row, now: now) {
             if let oldEditId = row.editEventId, oldEditId != deferred.eventId {
                 editTargetByEventId.removeValue(forKey: oldEditId)
@@ -197,7 +220,18 @@ actor TrscLocalSearchEngine {
         persistence?.upsert(eventId: targetId, row: row)
         enforceRoomLimit(event.roomId)
         enforceTotalLimit()
-        return rows[targetId] != nil
+        let retained = rows[targetId] != nil
+        if !retained { lastIndexLimitReached = true }
+        return retained
+    }
+
+    func indexResult(
+        _ event: TrscIndexableEvent,
+        history: Bool = false,
+        ownerUserId expectedOwner: String? = nil
+    ) -> (indexed: Bool, limitReached: Bool) {
+        let indexed = index(event, history: history, ownerUserId: expectedOwner)
+        return (indexed, lastIndexLimitReached)
     }
 
     private func editedRow(
@@ -223,6 +257,18 @@ actor TrscLocalSearchEngine {
         let preservedOriginalMsgType = existing.originalMsgType ?? (existing.editTs == nil ? existing.msgType : nil)
         let preservedOriginalMediaUrl = existing.originalMediaUrl ?? (existing.editTs == nil ? existing.mediaUrl : nil)
         let preservedOriginalFileName = existing.originalFileName ?? (existing.editTs == nil ? existing.fileName : nil)
+        let preservedOriginalAttachmentUrl = existing.originalAttachmentUrl
+            ?? (existing.editTs == nil ? existing.attachmentUrl : nil)
+        let preservedOriginalMimeType = existing.originalMimeType
+            ?? (existing.editTs == nil ? existing.mimeType : nil)
+        let preservedOriginalByteSize = existing.originalByteSize
+            ?? (existing.editTs == nil ? existing.byteSize : nil)
+        let preservedOriginalDurationMs = existing.originalDurationMs
+            ?? (existing.editTs == nil ? existing.durationMs : nil)
+        let preservedOriginalIsVoiceAudio = existing.originalIsVoiceAudio
+            ?? (existing.editTs == nil ? existing.isVoiceAudio : nil)
+        let preservedOriginalIsAudioContent = existing.originalIsAudioContent
+            ?? (existing.editTs == nil ? existing.isAudioContent : nil)
         return TrscSearchIndexRow(
             roomId: existing.roomId,
             originServerTs: existing.originServerTs,
@@ -240,6 +286,12 @@ actor TrscLocalSearchEngine {
             originalMsgType: preservedOriginalMsgType,
             originalMediaUrl: preservedOriginalMediaUrl,
             originalFileName: preservedOriginalFileName,
+            originalAttachmentUrl: preservedOriginalAttachmentUrl,
+            originalMimeType: preservedOriginalMimeType,
+            originalByteSize: preservedOriginalByteSize,
+            originalDurationMs: preservedOriginalDurationMs,
+            originalIsVoiceAudio: preservedOriginalIsVoiceAudio,
+            originalIsAudioContent: preservedOriginalIsAudioContent,
             byteSize: existing.byteSize ?? event.byteSize,
             durationMs: existing.durationMs ?? event.durationMs,
             isVoiceAudio: existing.isVoiceAudio,
@@ -251,8 +303,10 @@ actor TrscLocalSearchEngine {
     }
 
     private func deferEdit(_ event: TrscIndexableEvent, at key: TrscRoomEventKey) {
-        if let current = deferredEdits[key], current.originServerTs >= event.originServerTs { return }
-        deferredEdits[key] = event
+        var edits = deferredEdits[key] ?? [:]
+        if let current = edits[event.senderId], current.originServerTs >= event.originServerTs { return }
+        edits[event.senderId] = event
+        deferredEdits[key] = edits
     }
 
     @discardableResult
@@ -263,10 +317,18 @@ actor TrscLocalSearchEngine {
     func remove(eventId: String, roomId: String? = nil, ownerUserId expectedOwner: String? = nil) {
         if let expectedOwner, ownerUserId != expectedOwner { return }
         let row = rows[eventId]
-        let resolvedRoomId = roomId ?? row?.roomId
+        let editTargetRow = editTargetByEventId[eventId].flatMap { rows[$0] }
+        let deferredRoom = deferredEdits.first { $0.value.values.contains { $0.eventId == eventId } }?.key.roomId
+        let resolvedRoomId = roomId ?? row?.roomId ?? editTargetRow?.roomId ?? deferredRoom
         redactedEventIds.insert(TrscRoomEventKey(roomId: resolvedRoomId ?? "", eventId: eventId))
         deferredEdits.removeValue(forKey: TrscRoomEventKey(roomId: resolvedRoomId ?? "", eventId: eventId))
-        deferredEdits = deferredEdits.filter { $0.value.eventId != eventId }
+        deferredEdits = deferredEdits.filter { entry in
+            guard let resolvedRoomId else {
+                return !entry.value.values.contains { $0.eventId == eventId }
+            }
+            if entry.key.roomId != resolvedRoomId { return true }
+            return !entry.value.values.contains { $0.eventId == eventId }
+        }
 
         if let row, resolvedRoomId == nil || row.roomId == resolvedRoomId {
             rows.removeValue(forKey: eventId)
@@ -293,6 +355,16 @@ actor TrscLocalSearchEngine {
                         row.msgType = row.originalMsgType ?? row.msgType
                         row.mediaUrl = row.originalMediaUrl
                         row.fileName = row.originalFileName
+                        row.attachmentUrl = row.originalAttachmentUrl
+                        row.mimeType = row.originalMimeType
+                        row.byteSize = row.originalByteSize
+                        row.durationMs = row.originalDurationMs
+                        if let originalVoice = row.originalIsVoiceAudio {
+                            row.isVoiceAudio = originalVoice
+                        }
+                        if let originalAudio = row.originalIsAudioContent {
+                            row.isAudioContent = originalAudio
+                        }
                         rows[targetId] = row
                         persistence?.upsert(eventId: targetId, row: row)
                     } else {
@@ -335,20 +407,34 @@ actor TrscLocalSearchEngine {
     }
 
     private func enforceRoomLimit(_ roomId: String) {
-        guard let limit = roomRowLimit, let ids = eventIdsByRoom[roomId], ids.count > limit else { return }
+        guard let limit = roomRowLimit, let ids = eventIdsByRoom[roomId] else { return }
         let candidates: [(String, TrscSearchIndexRow)] = ids.compactMap { id in
-            guard let row = rows[id] else { return nil }
+            guard let row = rows[id], !row.isHistory else { return nil }
             return (id, row)
         }
-        for victim in oldestVictims(candidates, count: ids.count - limit) {
+        guard candidates.count > limit else { return }
+        for victim in oldestVictims(candidates, count: candidates.count - limit) {
             dropRow(eventId: victim.0, row: victim.1)
         }
     }
 
     private func enforceTotalLimit() {
         guard let limit = totalRowLimit, rows.count > limit else { return }
-        let candidates: [(String, TrscSearchIndexRow)] = rows.map { ($0.key, $0.value) }
-        for victim in oldestVictims(candidates, count: rows.count - limit) {
+        var overflow = rows.count - limit
+        let regular: [(String, TrscSearchIndexRow)] = rows.compactMap { entry in
+            guard !entry.value.isHistory else { return nil }
+            return (entry.key, entry.value)
+        }
+        for victim in oldestVictims(regular, count: overflow) {
+            dropRow(eventId: victim.0, row: victim.1)
+            overflow -= 1
+        }
+        guard overflow > 0 else { return }
+        let history: [(String, TrscSearchIndexRow)] = rows.compactMap { entry in
+            guard entry.value.isHistory else { return nil }
+            return (entry.key, entry.value)
+        }
+        for victim in oldestVictims(history, count: overflow) {
             dropRow(eventId: victim.0, row: victim.1)
         }
     }
@@ -394,7 +480,7 @@ actor TrscLocalSearchEngine {
         let depth = TrscSearchHistoryDepth(
             token: token,
             reachedStart: reachedStart,
-            isFull: added >= Self.historyRowsPerRoom
+            isFull: added >= historyRoomRowLimit
         )
         historyDepth[roomId] = depth
         historyClock += 1
@@ -405,14 +491,14 @@ actor TrscLocalSearchEngine {
 
     private func enforceHistoryTotal(keeping roomId: String) {
         var total = rows.values.reduce(0) { $0 + ($1.isHistory ? 1 : 0) }
-        guard total > Self.historyRowsTotal else { return }
+        guard total > historyTotalRowLimit else { return }
         var victims: [(room: String, touched: Int)] = []
         for (room, touched) in historyTouched where room != roomId {
             victims.append((room, touched))
         }
         victims.sort { $0.touched < $1.touched }
         for victim in victims {
-            guard total > Self.historyRowsTotal else { break }
+            guard total > historyTotalRowLimit else { break }
             let removed = rows.filter { $0.value.roomId == victim.room && $0.value.isHistory }
             for (eventId, row) in removed {
                 rows.removeValue(forKey: eventId)
