@@ -26,6 +26,7 @@ extension TrscIndexableEvent {
         let effective = (content["m.new_content"] as? [String: Any]) ?? content
         guard let msgType = effective["msgtype"] as? String,
               TrscLocalSearchTypes.indexedMsgTypes.contains(msgType),
+              !TrscSearchViewOnce.isMarked(content),
               !TrscSearchViewOnce.isMarked(effective) else { return nil }
 
         let isMedia = TrscLocalSearchTypes.mediaMsgTypes.contains(msgType)
@@ -47,11 +48,9 @@ extension TrscIndexableEvent {
         let audio = effective["org.matrix.msc1767.audio"] as? [String: Any]
         let durationMs = (audio?["duration"] as? NSNumber)?.int64Value
             ?? (info?["duration"] as? NSNumber)?.int64Value
-        let isVoiceAudio = msgType == kMXMessageTypeAudio
-            && ((effective["org.matrix.msc3245.voice"] != nil) || (effective["voice"] as? Bool == true))
+        let isVoiceAudio = Self.isVoiceAudio(msgType: msgType, content: effective)
         let mime = info?["mimetype"] as? String
-        let isAudioContent = msgType == kMXMessageTypeAudio
-            || (msgType == kMXMessageTypeFile && Self.isAudio(mime: mime, fileName: fileName))
+        let isAudioContent = Self.isAudioContent(msgType: msgType, mime: mime, fileName: fileName)
         let attachmentUrl = (effective["url"] as? String)
             ?? ((effective["file"] as? [String: Any])?["url"] as? String)
 
@@ -79,6 +78,16 @@ extension TrscIndexableEvent {
             attachmentUrl: attachmentUrl,
             mimeType: mime
         )
+    }
+
+    static func isVoiceAudio(msgType: String, content: [String: Any]) -> Bool {
+        guard msgType == kMXMessageTypeAudio else { return false }
+        return content["org.matrix.msc3245.voice"] != nil || (content["voice"] as? Bool == true)
+    }
+
+    static func isAudioContent(msgType: String, mime: String?, fileName: String?) -> Bool {
+        msgType == kMXMessageTypeAudio
+            || (msgType == kMXMessageTypeFile && isAudio(mime: mime, fileName: fileName))
     }
 
     private static func isAudio(mime: String?, fileName: String?) -> Bool {

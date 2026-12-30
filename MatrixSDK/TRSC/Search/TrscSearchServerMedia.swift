@@ -152,7 +152,7 @@ public enum TrscSearchServerMedia {
         } else {
             mediaUrl = nil
         }
-        let voice = (content["org.matrix.msc3245.voice"] as? Bool) ?? false
+        let mime = (info?["mimetype"] as? String) ?? (content["mimetype"] as? String)
         return TrscLocalSearchHit(
             eventId: eventId,
             roomId: roomId,
@@ -166,10 +166,10 @@ public enum TrscSearchServerMedia {
             byteSize: (info?["size"] as? NSNumber)?.int64Value,
             durationMs: (info?["duration"] as? NSNumber)?.int64Value
                 ?? (content["duration"] as? NSNumber)?.int64Value,
-            isVoiceAudio: voice,
-            isAudioContent: msgType == kMXMessageTypeAudio,
+            isVoiceAudio: TrscIndexableEvent.isVoiceAudio(msgType: msgType, content: content),
+            isAudioContent: TrscIndexableEvent.isAudioContent(msgType: msgType, mime: mime, fileName: fileName),
             attachmentUrl: url,
-            mimeType: (info?["mimetype"] as? String) ?? (content["mimetype"] as? String)
+            mimeType: mime
         )
     }
 
