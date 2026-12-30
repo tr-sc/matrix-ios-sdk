@@ -43,7 +43,10 @@ final class TrscLocalSearchSQLQuery {
             kind: kind, roomId: roomId, senderId: senderId, tokens: tokens,
             hiddenBefore: hiddenBefore, now: now
         )
-        return page(filter: filter, joinedRoomIds: joinedRoomIds, limit: limit, offset: offset)
+        return page(
+            filter: filter, joinedRoomIds: joinedRoomIds, limit: limit, offset: offset,
+            postMatch: Self.postMatch(for: kind)
+        )
     }
 
     func recent(
@@ -58,7 +61,10 @@ final class TrscLocalSearchSQLQuery {
             kind: kind, roomId: nil, senderId: nil, tokens: [],
             hiddenBefore: hiddenBefore, now: now
         )
-        return page(filter: filter, joinedRoomIds: joinedRoomIds, limit: limit, offset: offset)
+        return page(
+            filter: filter, joinedRoomIds: joinedRoomIds, limit: limit, offset: offset,
+            postMatch: Self.postMatch(for: kind)
+        )
     }
 
     func count(
@@ -75,7 +81,7 @@ final class TrscLocalSearchSQLQuery {
             kind: kind, roomId: roomId, senderId: senderId, tokens: tokens,
             hiddenBefore: hiddenBefore, now: now
         )
-        return count(filter)
+        return count(filter, postMatch: Self.postMatch(for: kind))
     }
 
     func roomMatches(
@@ -124,11 +130,17 @@ final class TrscLocalSearchSQLQuery {
         return TrscLocalRoomMatches(eventIds: ids, timestamps: stamps, total: total)
     }
 
+    private static func postMatch(for kind: TrscLocalSearchKind) -> ((TrscLocalSearchHit) -> Bool)? {
+        guard kind == .links else { return nil }
+        return { TrscSearchLink.first(in: $0.body) != nil }
+    }
+
     private func page(
         filter: Filter,
         joinedRoomIds: Set<String>,
         limit: Int,
-        offset: Int
+        offset: Int,
+        postMatch: ((TrscLocalSearchHit) -> Bool)? = nil
     ) -> TrscLocalSearchPage {
         guard limit > 0 else { return .empty }
         var hits: [TrscLocalSearchHit] = []
@@ -140,6 +152,7 @@ final class TrscLocalSearchSQLQuery {
             if rows.isEmpty { break }
             sqlOffset += rows.count
             for hit in rows {
+                if let postMatch, !postMatch(hit) { continue }
                 if scanned == limit { break }
                 scanned += 1
                 if joinedRoomIds.contains(hit.roomId) { hits.append(hit) }
@@ -267,7 +280,22 @@ final class TrscLocalSearchSQLQuery {
         return (rows as? [TrscLocalSearchHit]) ?? []
     }
 
-    private func count(_ filter: Filter) -> Int {
+    private func count(
+        _ filter: Filter,
+        postMatch: ((TrscLocalSearchHit) -> Bool)? = nil
+    ) -> Int {
+        if let postMatch {
+            var total = 0
+            var offset = 0
+            while true {
+                let rows = fetchHits(filter: filter, limit: chunkSize, offset: offset)
+                if rows.isEmpty { break }
+                offset += rows.count
+                total += rows.filter(postMatch).count
+                if rows.count < chunkSize { break }
+            }
+            return total
+        }
         let sql = "SELECT count(*) FROM trsc_search s\(filter.joins) WHERE \(filter.whereClause)"
         let result = database.read { connection -> Any? in
             try? connection.query(sql, bind: self.bind(filter.values), row: { statement -> Any? in

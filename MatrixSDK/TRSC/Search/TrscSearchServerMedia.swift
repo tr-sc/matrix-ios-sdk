@@ -124,6 +124,10 @@ public enum TrscSearchServerMedia {
               TrscLocalSearchTypes.attachmentMsgTypes.contains(msgType),
               !TrscSearchViewOnce.isMarked(content),
               !TrscSearchViewOnce.isMarked(content["m.new_content"] as? [String: Any]) else { return nil }
+        if (content["m.relates_to"] as? [String: Any])?["rel_type"] as? String == MXEventRelationTypeReplace {
+            return nil
+        }
+        if content["m.new_content"] != nil { return nil }
         let ts = (event["origin_server_ts"] as? NSNumber)?.int64Value ?? 0
         if hiddenBefore > 0, UInt64(max(0, ts)) <= hiddenBefore { return nil }
         if let unsigned = event["unsigned"] as? [String: Any],
