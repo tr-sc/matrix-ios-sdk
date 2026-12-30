@@ -267,6 +267,7 @@ public enum TrscSearchServerMedia {
         var hits: [TrscLocalSearchHit] = []
         var failed = false
         for _ in 0..<max(1, maxPages) {
+            guard !Task.isCancelled else { break }
             guard let page = await loadPage(current) else {
                 failed = true
                 break
