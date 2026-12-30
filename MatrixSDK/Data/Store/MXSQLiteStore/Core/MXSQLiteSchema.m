@@ -42,6 +42,12 @@
              "original_msg_type TEXT, "
              "original_media_url TEXT, "
              "original_file_name TEXT, "
+             "original_attachment_url TEXT, "
+             "original_mime_type TEXT, "
+             "original_byte_size INTEGER, "
+             "original_duration_ms INTEGER, "
+             "original_is_voice INTEGER, "
+             "original_is_audio INTEGER, "
              "byte_size INTEGER, "
              "duration_ms INTEGER, "
              "is_voice INTEGER NOT NULL DEFAULT 0, "
@@ -54,8 +60,8 @@
             @"CREATE INDEX IF NOT EXISTS trsc_search_type ON trsc_search(msg_type, ts)",
 
             @"CREATE TABLE IF NOT EXISTS trsc_search_history ("
-             "rid INTEGER PRIMARY KEY, "
-             "room_id TEXT NOT NULL, "
+             "room_id TEXT PRIMARY KEY, "
+             "rid INTEGER NOT NULL, "
              "token TEXT, "
              "reached_start INTEGER NOT NULL DEFAULT 0, "
              "is_full INTEGER NOT NULL DEFAULT 0, "
@@ -70,10 +76,15 @@
             @"CREATE TABLE IF NOT EXISTS trsc_search_meta (key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID",
 
             @"CREATE TABLE IF NOT EXISTS trsc_search_pending ("
-             "event_id TEXT PRIMARY KEY, "
+             "event_id TEXT NOT NULL, "
              "rid INTEGER NOT NULL, "
              "room_id TEXT NOT NULL, "
-             "ts INTEGER NOT NULL)",
+             "ts INTEGER NOT NULL, "
+             "PRIMARY KEY (room_id, event_id))",
+
+            @"CREATE TRIGGER IF NOT EXISTS trsc_search_history_rid AFTER INSERT ON room BEGIN "
+             "UPDATE trsc_search_history SET rid = new.rid "
+             "WHERE room_id = new.room_id AND rid != new.rid; END",
         ];
 #pragma clang diagnostic pop
     });

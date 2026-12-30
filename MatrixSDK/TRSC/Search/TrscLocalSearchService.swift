@@ -17,6 +17,11 @@ public final class TrscLocalSearchService: NSObject {
 
     public private(set) var status = TrscLocalIndexStatus()
 
+    private enum BufferedLiveAction {
+        case event(MXEvent)
+        case decrypted(roomId: String, eventId: String)
+    }
+
     var currentGeneration: Int { generation }
 
     private weak var session: MXSession?
@@ -37,6 +42,8 @@ public final class TrscLocalSearchService: NSObject {
     private var pendingEditTargets: Set<String> = []
     private var liveListener: Any?
     private var decryptObserver: NSObjectProtocol?
+    private var bufferingLiveActions = false
+    private var bufferedLiveActions: [BufferedLiveAction] = []
     private var hiddenBefore: [String: Int64] = [:]
     private var pendingUTD: [String: Set<String>] = [:]
 
@@ -65,7 +72,9 @@ public final class TrscLocalSearchService: NSObject {
         let startGeneration = generation
         runTask = Task { [weak self] in
             guard let self else { return }
+            guard !Task.isCancelled, self.generation == startGeneration else { return }
             await self.ensureSetup()
+            guard !Task.isCancelled, self.generation == startGeneration else { return }
             await self.run(generation: startGeneration)
             if self.generation == startGeneration { self.runTask = nil }
         }
@@ -109,10 +118,11 @@ public final class TrscLocalSearchService: NSObject {
     }
 
     public func prioritize(roomId: String) async {
+        let startGeneration = generation
         await ensureSetup()
+        guard generation == startGeneration else { return }
         guard let session = session, let store = session.store, let userId = session.myUserId else { return }
         guard !indexedRoomIds.contains(roomId) else { return }
-        let startGeneration = generation
         await engine.prepare(ownerUserId: userId)
         let roomLimit = Self.roomLimit(for: (session.rooms ?? []).filter { $0.summary?.membership == .join }.count)
         await engine.setRowLimits(room: roomLimit, total: Self.totalRowBudget)
@@ -161,6 +171,8 @@ public final class TrscLocalSearchService: NSObject {
         generation += 1
         startedForUserId = nil
         stopLiveIndexing()
+        bufferingLiveActions = false
+        bufferedLiveActions.removeAll()
         generation += 1
         Task { await self.engine.clear() }
         status = TrscLocalIndexStatus()
@@ -179,6 +191,8 @@ public final class TrscLocalSearchService: NSObject {
             guard let self, self.generation == startGeneration, self.setupSequence == sequence,
                   let session = self.session, let userId = session.myUserId else { return }
             self.startedForUserId = userId
+            self.bufferingLiveActions = true
+            self.bufferedLiveActions.removeAll()
             self.attachLive(session: session)
             if let persistence = self.persistence {
                 let snapshot = await Task.detached(priority: .utility) {
@@ -209,6 +223,7 @@ public final class TrscLocalSearchService: NSObject {
             guard self.generation == startGeneration, self.setupSequence == sequence else { return }
             self.publish { $0.indexedEvents = count }
             self.setupDone = true
+            self.flushBufferedLiveActions()
         }
         setupTask = task
         await task.value
@@ -219,7 +234,14 @@ public final class TrscLocalSearchService: NSObject {
         stopLiveIndexing()
         liveListener = session.listenToEvents([.roomMessage, .roomEncrypted, .roomRedaction]) { [weak self] event, direction, _ in
             guard direction == .forwards else { return }
-            Task { @MainActor in self?.indexLive(event: event) }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.bufferingLiveActions {
+                    self.bufferedLiveActions.append(.event(event))
+                } else {
+                    self.indexLive(event: event)
+                }
+            }
         }
         decryptObserver = NotificationCenter.default.addObserver(
             forName: .mxEventDidDecrypt,
@@ -228,7 +250,28 @@ public final class TrscLocalSearchService: NSObject {
         ) { [weak self] note in
             guard let event = note.object as? MXEvent,
                   let roomId = event.roomId, let eventId = event.eventId else { return }
-            Task { @MainActor in self?.indexAfterDecryption(roomId: roomId, eventId: eventId) }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.bufferingLiveActions {
+                    self.bufferedLiveActions.append(.decrypted(roomId: roomId, eventId: eventId))
+                } else {
+                    self.indexAfterDecryption(roomId: roomId, eventId: eventId)
+                }
+            }
+        }
+    }
+
+    private func flushBufferedLiveActions() {
+        bufferingLiveActions = false
+        let actions = bufferedLiveActions
+        bufferedLiveActions.removeAll()
+        for action in actions {
+            switch action {
+            case .event(let event):
+                indexLive(event: event)
+            case .decrypted(let roomId, let eventId):
+                indexAfterDecryption(roomId: roomId, eventId: eventId)
+            }
         }
     }
 
@@ -385,7 +428,7 @@ public final class TrscLocalSearchService: NSObject {
                     generation: startGeneration, maxAdded: Int.max, added: &indexed,
                     undecryptableStreak: &streak, deferredEdits: &deferred
                 )
-                if result == .stopped { return indexed }
+                if result == .stopped || result == .capacityReached { return indexed }
                 guard let lastEvent = page.events.last,
                       let lastOrder = order(of: lastEvent.eventId, roomId: roomId, timelineStore: timelineStore),
                       lastOrder > after else { break }
@@ -422,7 +465,7 @@ public final class TrscLocalSearchService: NSObject {
                     generation: startGeneration, maxAdded: max(0, budget - count),
                     added: &indexed, undecryptableStreak: &streak, deferredEdits: &deferred
                 )
-                if result == .stopped { break }
+                if result == .stopped || result == .capacityReached { break }
                 count = await engine.rowCount(roomId: roomId)
                 guard let firstEvent = page.events.first,
                       let firstOrder = order(of: firstEvent.eventId, roomId: roomId, timelineStore: timelineStore),
@@ -474,7 +517,7 @@ public final class TrscLocalSearchService: NSObject {
                     generation: startGeneration, maxAdded: initial ? budget - indexed : Int.max,
                     added: &indexed, undecryptableStreak: &streak, deferredEdits: &deferred
                 )
-                if result == .stopped { break }
+                if result == .stopped || result == .capacityReached { break }
             }
             scanned += batch.count
             if firstKnown != nil { break }
@@ -486,6 +529,7 @@ public final class TrscLocalSearchService: NSObject {
     private enum IngestResult {
         case completed
         case budgetReached
+        case capacityReached
         case stopped
     }
 
@@ -516,13 +560,13 @@ public final class TrscLocalSearchService: NSObject {
         for event in batch {
             guard generation == startGeneration else { return .stopped }
             if let mark = hiddenBefore[roomId], event.originServerTs <= mark {
-                if let eventId = event.eventId { clearPending(eventId: eventId) }
+                if let eventId = event.eventId { clearPending(eventId: eventId, roomId: roomId) }
                 continue
             }
             let now = Int64(clamping: TrscSearchRetention.nowMs())
             if let deadline = TrscSearchRetention.localDeadlineMs(of: event),
                Int64(clamping: deadline) <= now {
-                if let eventId = event.eventId { clearPending(eventId: eventId) }
+                if let eventId = event.eventId { clearPending(eventId: eventId, roomId: roomId) }
                 continue
             }
             if event.eventType == .roomEncrypted, event.clear == nil {
@@ -537,31 +581,31 @@ public final class TrscLocalSearchService: NSObject {
             let clear = event.clear ?? event
             if clear.eventType == .roomRedaction {
                 if let redacted = event.redacts ?? clear.redacts {
-                    clearPending(eventId: redacted)
+                    clearPending(eventId: redacted, roomId: roomId)
                     await engine.remove(eventId: redacted, roomId: roomId, ownerUserId: owner)
                 }
-                if let eventId = event.eventId { clearPending(eventId: eventId) }
+                if let eventId = event.eventId { clearPending(eventId: eventId, roomId: roomId) }
                 continue
             }
             if event.isRedactedEvent() {
                 if let eventId = event.eventId {
-                    clearPending(eventId: eventId)
+                    clearPending(eventId: eventId, roomId: roomId)
                     await engine.remove(eventId: eventId, roomId: roomId, ownerUserId: owner)
                 }
                 continue
             }
             guard let indexable = TrscIndexableEvent(event: event) else {
-                if let eventId = event.eventId { clearPending(eventId: eventId) }
+                if let eventId = event.eventId { clearPending(eventId: eventId, roomId: roomId) }
                 continue
             }
             if awaitingKey.contains(indexable.eventId) {
                 guard let current = store.event(withEventId: indexable.eventId, inRoom: roomId),
                       !current.isRedactedEvent() else {
-                    clearPending(eventId: indexable.eventId)
+                    clearPending(eventId: indexable.eventId, roomId: roomId)
                     continue
                 }
             }
-            let wasAdded = await indexCurrent(
+            let currentResult = await indexCurrent(
                 indexable,
                 store: store,
                 owner: owner,
@@ -569,12 +613,14 @@ public final class TrscLocalSearchService: NSObject {
                 deferredEdit: deferredEdits.removeValue(forKey: indexable.eventId)
             )
             guard generation == startGeneration else { return .stopped }
+            if currentResult.limitReached { return .capacityReached }
+            let wasAdded = currentResult.added
             if !wasAdded, let target = indexable.replacesEventId, pendingEditTargets.contains(target),
                indexable.originServerTs > (deferredEdits[target]?.originServerTs ?? .min) {
                 deferredEdits[target] = indexable
             }
             if wasAdded { added += 1 }
-            clearPending(eventId: indexable.eventId)
+            clearPending(eventId: indexable.eventId, roomId: roomId)
             if added - addedBefore >= maxAdded { return .budgetReached }
         }
         await Task.yield()
@@ -598,14 +644,17 @@ public final class TrscLocalSearchService: NSObject {
         owner: String,
         decryptedBatch: [MXEvent] = [],
         deferredEdit: TrscIndexableEvent? = nil
-    ) async -> Bool {
+    ) async -> (added: Bool, limitReached: Bool) {
         let now = Int64(clamping: TrscSearchRetention.nowMs())
-        if let expires = event.expiresAtMs, expires <= now { return false }
-        if let mark = hiddenBefore[event.roomId], event.originServerTs <= mark { return false }
-        guard canIndexEdit(event, store: store, decryptedBatch: decryptedBatch) else { return false }
+        if let expires = event.expiresAtMs, expires <= now { return (false, false) }
+        if let mark = hiddenBefore[event.roomId], event.originServerTs <= mark { return (false, false) }
+        guard canIndexEdit(event, store: store, decryptedBatch: decryptedBatch) else { return (false, false) }
         let startGeneration = generation
-        let added = await engine.index(event, ownerUserId: owner)
-        guard generation == startGeneration, pendingEditTargets.remove(event.eventId) != nil else { return added }
+        let result = await engine.indexResult(event, ownerUserId: owner)
+        guard generation == startGeneration else { return (false, result.limitReached) }
+        if result.limitReached { return (false, true) }
+        let added = result.indexed
+        guard pendingEditTargets.remove(event.eventId) != nil else { return (added, false) }
         let edits = store.relations(forEvent: event.eventId, inRoom: event.roomId, relationType: MXEventRelationTypeReplace)
         var candidates = edits.compactMap { TrscIndexableEvent(event: $0) }
         if let deferredEdit,
@@ -618,7 +667,7 @@ public final class TrscLocalSearchService: NSObject {
         if let latest, event.replacesEventId == nil, visibleOriginal(of: latest, store: store) != nil {
             _ = await engine.index(latest, ownerUserId: owner)
         }
-        return added
+        return (added, false)
     }
 
     private func visibleOriginal(of event: TrscIndexableEvent, store: MXStore) -> MXEvent? {
@@ -649,29 +698,28 @@ public final class TrscLocalSearchService: NSObject {
     }
 
     func indexLive(event: MXEvent) {
-        guard let owner = startedForUserId else { return }
+        guard let owner = startedForUserId, let roomId = event.roomId else { return }
         let startGeneration = generation
         let clear = event.clear ?? event
         if clear.eventType == .roomRedaction {
             if let redacted = TrscIndexableEvent.redactionTarget(from: event) {
                 pendingEditTargets.remove(redacted)
-                clearPending(eventId: redacted)
+                clearPending(eventId: redacted, roomId: roomId)
                 Task { [weak self] in
                     guard let self, self.generation == startGeneration else { return }
-                    await self.engine.remove(eventId: redacted, roomId: event.roomId, ownerUserId: owner)
+                    await self.engine.remove(eventId: redacted, roomId: roomId, ownerUserId: owner)
                 }
             }
             return
         }
-        guard let roomId = event.roomId else { return }
         if let mark = hiddenBefore[roomId], event.originServerTs <= mark {
-            if let eventId = event.eventId { clearPending(eventId: eventId) }
+            if let eventId = event.eventId { clearPending(eventId: eventId, roomId: roomId) }
             return
         }
         let now = Int64(clamping: TrscSearchRetention.nowMs())
         if let deadline = TrscSearchRetention.localDeadlineMs(of: event),
            Int64(clamping: deadline) <= now {
-            if let eventId = event.eventId { clearPending(eventId: eventId) }
+            if let eventId = event.eventId { clearPending(eventId: eventId, roomId: roomId) }
             return
         }
         if event.eventType == .roomEncrypted, event.clear == nil {
@@ -684,7 +732,7 @@ public final class TrscLocalSearchService: NSObject {
         Task { [weak self] in
             guard let self, self.generation == startGeneration, let store = self.session?.store else { return }
             _ = await self.indexCurrent(indexable, store: store, owner: owner)
-            self.clearPending(eventId: indexable.eventId)
+            self.clearPending(eventId: indexable.eventId, roomId: roomId)
         }
     }
 
@@ -699,15 +747,15 @@ public final class TrscLocalSearchService: NSObject {
             if clear.eventType == .roomRedaction {
                 if let target = TrscIndexableEvent.redactionTarget(from: stored) {
                     self.pendingEditTargets.remove(target)
-                    self.clearPending(eventId: target)
+                    self.clearPending(eventId: target, roomId: roomId)
                     await self.engine.remove(eventId: target, roomId: roomId, ownerUserId: owner)
                 }
-                self.clearPending(eventId: eventId)
+                self.clearPending(eventId: eventId, roomId: roomId)
                 return
             }
             guard stored.clear != nil, let indexable = TrscIndexableEvent(event: stored) else { return }
             _ = await self.indexCurrent(indexable, store: store, owner: owner)
-            self.clearPending(eventId: eventId)
+            self.clearPending(eventId: eventId, roomId: roomId)
         }
     }
 
@@ -717,13 +765,10 @@ public final class TrscLocalSearchService: NSObject {
         }
     }
 
-    private func clearPending(eventId: String) {
-        for roomId in Array(pendingUTD.keys) {
-            guard var ids = pendingUTD[roomId], ids.remove(eventId) != nil else { continue }
-            if ids.isEmpty { pendingUTD.removeValue(forKey: roomId) } else { pendingUTD[roomId] = ids }
-            persistence?.removePending(eventId: eventId)
-            return
-        }
+    private func clearPending(eventId: String, roomId: String) {
+        guard var ids = pendingUTD[roomId], ids.remove(eventId) != nil else { return }
+        if ids.isEmpty { pendingUTD.removeValue(forKey: roomId) } else { pendingUTD[roomId] = ids }
+        persistence?.removePending(eventId: eventId, roomId: roomId)
     }
 
     private func retryPendingUTD(
@@ -741,7 +786,7 @@ public final class TrscLocalSearchService: NSObject {
                 if let event = store.event(withEventId: eventId, inRoom: roomId) {
                     events.append(event)
                 } else {
-                    clearPending(eventId: eventId)
+                    clearPending(eventId: eventId, roomId: roomId)
                 }
             }
             guard !events.isEmpty else { continue }
@@ -937,15 +982,31 @@ public final class TrscLocalSearchService: NSObject {
 
     @discardableResult
     func indexHistory(_ event: TrscIndexableEvent, ownerUserId: String?) async -> Bool {
+        await indexHistoryAttempt(event, ownerUserId: ownerUserId).indexed
+    }
+
+    func indexHistoryAttempt(
+        _ event: TrscIndexableEvent,
+        ownerUserId: String?
+    ) async -> TrscHistoryIndexResult {
         let startGeneration = generation
         await ensureSetup()
-        guard generation == startGeneration else { return false }
+        guard generation == startGeneration else {
+            return TrscHistoryIndexResult(indexed: false, limitReached: false)
+        }
         let now = Int64(clamping: TrscSearchRetention.nowMs())
-        if let expires = event.expiresAtMs, expires <= now { return false }
-        if let mark = hiddenBefore[event.roomId], event.originServerTs <= mark { return false }
+        if let expires = event.expiresAtMs, expires <= now {
+            return TrscHistoryIndexResult(indexed: false, limitReached: false)
+        }
+        if let mark = hiddenBefore[event.roomId], event.originServerTs <= mark {
+            return TrscHistoryIndexResult(indexed: false, limitReached: false)
+        }
         await engine.setHiddenBefore(hiddenBefore)
-        guard generation == startGeneration else { return false }
-        return await engine.indexHistory(event, ownerUserId: ownerUserId)
+        guard generation == startGeneration else {
+            return TrscHistoryIndexResult(indexed: false, limitReached: false)
+        }
+        let result = await engine.indexResult(event, history: true, ownerUserId: ownerUserId)
+        return TrscHistoryIndexResult(indexed: result.indexed, limitReached: result.limitReached)
     }
 }
 

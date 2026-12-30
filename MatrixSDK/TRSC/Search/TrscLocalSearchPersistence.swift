@@ -15,7 +15,7 @@ protocol TrscLocalSearchPersisting: AnyObject {
     func saveHistoryDepth(roomId: String, depth: TrscSearchHistoryDepth, touched: Int)
     func removeHistory(roomId: String)
     func addPending(eventId: String, roomId: String, ts: Int64)
-    func removePending(eventId: String)
+    func removePending(eventId: String, roomId: String)
     func clear()
     func flush()
 }
@@ -40,7 +40,8 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
         case history(roomId: String, depth: TrscSearchHistoryDepth, touched: Int)
         case removeHistory(String)
         case pending(eventId: String, roomId: String, ts: Int64)
-        case removePending(String)
+        case removePending(eventId: String, roomId: String)
+        case reset(formatVersion: Int, ownerUserId: String)
         case clear
     }
 
@@ -48,8 +49,10 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
     private var database: MXSQLiteDatabase? { databaseProvider() }
     private let queue = DispatchQueue(label: "org.matrix.sdk.trsc.search.persistence")
     private let lock = NSLock()
+    private static let maxAutomaticWriteRetries = 5
     private var pending: [Operation] = []
     private var scheduled = false
+    private var writeFailures = 0
     private(set) var hasFTS = false
 
     init(databaseProvider: @escaping () -> MXSQLiteDatabase?) {
@@ -82,8 +85,9 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
             let rows = try? connection.query(
                 "SELECT event_id, room_id, ts, edit_ts, edit_event_id, sender, msg_type, body, norm_body, "
                     + "media_url, file_name, expires_at, original_body, original_norm_body, original_msg_type, "
-                    + "original_media_url, original_file_name, byte_size, duration_ms, is_voice, is_audio, "
-                    + "attachment_url, mime_type, is_history FROM trsc_search",
+                    + "original_media_url, original_file_name, original_attachment_url, original_mime_type, "
+                    + "original_byte_size, original_duration_ms, original_is_voice, original_is_audio, "
+                    + "byte_size, duration_ms, is_voice, is_audio, attachment_url, mime_type, is_history FROM trsc_search",
                 bind: nil,
                 row: { statement -> Any? in
                     guard let eventId = statement.text(at: 0), let roomId = statement.text(at: 1) else { return nil }
@@ -104,13 +108,19 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
                         originalMsgType: statement.text(at: 14),
                         originalMediaUrl: statement.text(at: 15),
                         originalFileName: statement.text(at: 16),
-                        byteSize: statement.isNull(at: 17) ? nil : statement.int64(at: 17),
-                        durationMs: statement.isNull(at: 18) ? nil : statement.int64(at: 18),
-                        isVoiceAudio: statement.int64(at: 19) != 0,
-                        isAudioContent: statement.int64(at: 20) != 0,
-                        attachmentUrl: statement.text(at: 21),
-                        mimeType: statement.text(at: 22),
-                        isHistory: statement.int64(at: 23) != 0
+                        originalAttachmentUrl: statement.text(at: 17),
+                        originalMimeType: statement.text(at: 18),
+                        originalByteSize: statement.isNull(at: 19) ? nil : statement.int64(at: 19),
+                        originalDurationMs: statement.isNull(at: 20) ? nil : statement.int64(at: 20),
+                        originalIsVoiceAudio: statement.isNull(at: 21) ? nil : statement.int64(at: 21) != 0,
+                        originalIsAudioContent: statement.isNull(at: 22) ? nil : statement.int64(at: 22) != 0,
+                        byteSize: statement.isNull(at: 23) ? nil : statement.int64(at: 23),
+                        durationMs: statement.isNull(at: 24) ? nil : statement.int64(at: 24),
+                        isVoiceAudio: statement.int64(at: 25) != 0,
+                        isAudioContent: statement.int64(at: 26) != 0,
+                        attachmentUrl: statement.text(at: 27),
+                        mimeType: statement.text(at: 28),
+                        isHistory: statement.int64(at: 29) != 0
                     )
                     return LoadedRow(eventId: eventId, row: row)
                 }
@@ -174,15 +184,8 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
     }
 
     private func reset(formatVersion: Int, ownerUserId: String) {
-        write { connection in
-            try connection.run("DELETE FROM trsc_search", bind: nil)
-            try connection.run("DELETE FROM trsc_search_history", bind: nil)
-            try connection.run("DELETE FROM trsc_search_deleted", bind: nil)
-            try connection.run("DELETE FROM trsc_search_pending", bind: nil)
-            try connection.run("DELETE FROM trsc_search_meta", bind: nil)
-            try connection.run("INSERT OR REPLACE INTO trsc_search_meta (key, value) VALUES ('format_version', ?1)", bind: { $0.bindText(String(formatVersion), at: 1) })
-            try connection.run("INSERT OR REPLACE INTO trsc_search_meta (key, value) VALUES ('owner_user_id', ?1)", bind: { $0.bindText(ownerUserId, at: 1) })
-        }
+        enqueue(.reset(formatVersion: formatVersion, ownerUserId: ownerUserId))
+        flush()
     }
 
     private struct LoadedRow {
@@ -212,7 +215,9 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
     }
     func removeHistory(roomId: String) { enqueue(.removeHistory(roomId)) }
     func addPending(eventId: String, roomId: String, ts: Int64) { enqueue(.pending(eventId: eventId, roomId: roomId, ts: ts)) }
-    func removePending(eventId: String) { enqueue(.removePending(eventId)) }
+    func removePending(eventId: String, roomId: String) {
+        enqueue(.removePending(eventId: eventId, roomId: roomId))
+    }
 
     func clear() {
         enqueue(.clear)
@@ -223,10 +228,11 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
         lock.lock()
         pending.append(operation)
         let shouldSchedule = !scheduled
-        scheduled = true
+        if shouldSchedule { scheduled = true }
+        let delay = writeFailures > Self.maxAutomaticWriteRetries ? 5.0 : 0.15
         lock.unlock()
         if shouldSchedule {
-            queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            queue.asyncAfter(deadline: .now() + delay) { [weak self] in
                 self?.flushLocked()
             }
         }
@@ -284,8 +290,28 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
                     try connection.run("DELETE FROM trsc_search_history WHERE room_id = ?1", bind: { $0.bindText(roomId, at: 1) })
                 case .pending(let eventId, let roomId, let ts):
                     try Self.savePending(eventId: eventId, roomId: roomId, ts: ts, connection: connection)
-                case .removePending(let eventId):
-                    try connection.run("DELETE FROM trsc_search_pending WHERE event_id = ?1", bind: { $0.bindText(eventId, at: 1) })
+                case .removePending(let eventId, let roomId):
+                    try connection.run(
+                        "DELETE FROM trsc_search_pending WHERE event_id = ?1 AND room_id = ?2",
+                        bind: { statement in
+                            statement.bindText(eventId, at: 1)
+                            statement.bindText(roomId, at: 2)
+                        }
+                    )
+                case .reset(let formatVersion, let ownerUserId):
+                    try connection.run("DELETE FROM trsc_search", bind: nil)
+                    try connection.run("DELETE FROM trsc_search_history", bind: nil)
+                    try connection.run("DELETE FROM trsc_search_deleted", bind: nil)
+                    try connection.run("DELETE FROM trsc_search_pending", bind: nil)
+                    try connection.run("DELETE FROM trsc_search_meta", bind: nil)
+                    try connection.run(
+                        "INSERT OR REPLACE INTO trsc_search_meta (key, value) VALUES ('format_version', ?1)",
+                        bind: { $0.bindText(String(formatVersion), at: 1) }
+                    )
+                    try connection.run(
+                        "INSERT OR REPLACE INTO trsc_search_meta (key, value) VALUES ('owner_user_id', ?1)",
+                        bind: { $0.bindText(ownerUserId, at: 1) }
+                    )
                 case .clear:
                     try connection.run("DELETE FROM trsc_search", bind: nil)
                     try connection.run("DELETE FROM trsc_search_history", bind: nil)
@@ -295,14 +321,22 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
                 }
             }
         }
-        guard !written else { return }
+        guard !written else {
+            lock.lock()
+            writeFailures = 0
+            lock.unlock()
+            return
+        }
         lock.lock()
         pending.insert(contentsOf: operations, at: 0)
-        let shouldSchedule = !scheduled
-        scheduled = true
+        writeFailures += 1
+        let attempt = writeFailures
+        let shouldSchedule = !scheduled && attempt <= Self.maxAutomaticWriteRetries
+        if shouldSchedule { scheduled = true }
         lock.unlock()
         if shouldSchedule {
-            queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            let delay = min(5.0, 0.15 * pow(2.0, Double(attempt - 1)))
+            queue.asyncAfter(deadline: .now() + delay) { [weak self] in
                 self?.flushLocked()
             }
         }
@@ -320,9 +354,11 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
         let sql = "INSERT INTO trsc_search ("
             + "event_id, rid, room_id, ts, sender, msg_type, body, norm_body, media_url, file_name, expires_at, "
             + "edit_ts, edit_event_id, original_body, original_norm_body, original_msg_type, original_media_url, "
-            + "original_file_name, byte_size, duration_ms, is_voice, is_audio, attachment_url, mime_type, is_history) "
+            + "original_file_name, original_attachment_url, original_mime_type, original_byte_size, "
+            + "original_duration_ms, original_is_voice, original_is_audio, byte_size, duration_ms, is_voice, is_audio, "
+            + "attachment_url, mime_type, is_history) "
             + "VALUES (?1, COALESCE((SELECT rid FROM room WHERE room_id = ?3), 0), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, "
-            + "?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25) "
+            + "?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31) "
             + "ON CONFLICT(event_id) DO UPDATE SET "
             + "rid = excluded.rid, room_id = excluded.room_id, ts = excluded.ts, sender = excluded.sender, "
             + "msg_type = excluded.msg_type, body = excluded.body, norm_body = excluded.norm_body, "
@@ -330,7 +366,13 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
             + "edit_ts = excluded.edit_ts, edit_event_id = excluded.edit_event_id, "
             + "original_body = excluded.original_body, original_norm_body = excluded.original_norm_body, "
             + "original_msg_type = excluded.original_msg_type, original_media_url = excluded.original_media_url, "
-            + "original_file_name = excluded.original_file_name, byte_size = excluded.byte_size, "
+            + "original_file_name = excluded.original_file_name, "
+            + "original_attachment_url = excluded.original_attachment_url, "
+            + "original_mime_type = excluded.original_mime_type, "
+            + "original_byte_size = excluded.original_byte_size, "
+            + "original_duration_ms = excluded.original_duration_ms, "
+            + "original_is_voice = excluded.original_is_voice, "
+            + "original_is_audio = excluded.original_is_audio, byte_size = excluded.byte_size, "
             + "duration_ms = excluded.duration_ms, is_voice = excluded.is_voice, is_audio = excluded.is_audio, "
             + "attachment_url = excluded.attachment_url, mime_type = excluded.mime_type, "
             + "is_history = excluded.is_history"
@@ -352,13 +394,19 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
             bindText(row.originalMsgType, at: 16, to: statement)
             bindText(row.originalMediaUrl, at: 17, to: statement)
             bindText(row.originalFileName, at: 18, to: statement)
-            bindInt64(row.byteSize, at: 19, to: statement)
-            bindInt64(row.durationMs, at: 20, to: statement)
-            statement.bindInt64(row.isVoiceAudio ? 1 : 0, at: 21)
-            statement.bindInt64(row.isAudioContent ? 1 : 0, at: 22)
-            bindText(row.attachmentUrl, at: 23, to: statement)
-            bindText(row.mimeType, at: 24, to: statement)
-            statement.bindInt64(row.isHistory ? 1 : 0, at: 25)
+            bindText(row.originalAttachmentUrl, at: 19, to: statement)
+            bindText(row.originalMimeType, at: 20, to: statement)
+            bindInt64(row.originalByteSize, at: 21, to: statement)
+            bindInt64(row.originalDurationMs, at: 22, to: statement)
+            bindBool(row.originalIsVoiceAudio, at: 23, to: statement)
+            bindBool(row.originalIsAudioContent, at: 24, to: statement)
+            bindInt64(row.byteSize, at: 25, to: statement)
+            bindInt64(row.durationMs, at: 26, to: statement)
+            statement.bindInt64(row.isVoiceAudio ? 1 : 0, at: 27)
+            statement.bindInt64(row.isAudioContent ? 1 : 0, at: 28)
+            bindText(row.attachmentUrl, at: 29, to: statement)
+            bindText(row.mimeType, at: 30, to: statement)
+            statement.bindInt64(row.isHistory ? 1 : 0, at: 31)
         }
     }
 
@@ -425,6 +473,10 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
 
     private static func bindInt64(_ value: Int64?, at index: Int, to statement: MXSQLiteStatement) {
         if let value { statement.bindInt64(value, at: Int32(index)) } else { statement.bindNull(at: Int32(index)) }
+    }
+
+    private static func bindBool(_ value: Bool?, at index: Int, to statement: MXSQLiteStatement) {
+        if let value { statement.bindInt64(value ? 1 : 0, at: Int32(index)) } else { statement.bindNull(at: Int32(index)) }
     }
 
     private func prepareFTS() {
