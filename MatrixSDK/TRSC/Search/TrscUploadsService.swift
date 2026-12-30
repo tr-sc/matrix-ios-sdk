@@ -33,20 +33,13 @@ public final class TrscUploadsService {
     ) async -> Page? {
         guard let session else { return nil }
         if session.room(withRoomId: roomId)?.summary.isEncrypted == true {
-            var hits: [TrscLocalSearchHit] = []
-            var offset = 0
-            let chunk = max(1, limit)
-            while true {
-                let page = await session.trscLocalSearchService.recent(
+            let hits = await Self.collectLocalHits(limit: limit, hiddenBefore: hiddenBefore) { chunk, offset in
+                await session.trscLocalSearchService.recent(
                     kind: .any,
                     joinedRoomIds: [roomId],
                     limit: chunk,
                     offset: offset
                 )
-                if page.scanned == 0 { break }
-                hits += page.hits.filter { TrscLocalSearchTypes.attachmentMsgTypes.contains($0.msgType) }
-                offset += page.scanned
-                if page.hits.isEmpty { break }
             }
             return Page(hits: hits, nextToken: nil, hasMore: false)
         }
@@ -60,6 +53,29 @@ public final class TrscUploadsService {
             limit: limit
         ) else { return nil }
         return Page(hits: page.hits, nextToken: page.next, hasMore: page.next != nil)
+    }
+
+    static func collectLocalHits(
+        limit: Int,
+        hiddenBefore: UInt64,
+        fetch: (_ limit: Int, _ offset: Int) async -> TrscLocalSearchPage
+    ) async -> [TrscLocalSearchHit] {
+        guard limit > 0 else { return [] }
+        let chunk = max(1, limit)
+        var hits: [TrscLocalSearchHit] = []
+        var offset = 0
+        while hits.count < limit {
+            let page = await fetch(chunk, offset)
+            if page.scanned == 0 { break }
+            offset += page.scanned
+            for hit in page.hits {
+                guard TrscLocalSearchTypes.attachmentMsgTypes.contains(hit.msgType) else { continue }
+                if hiddenBefore > 0, UInt64(max(0, hit.originServerTs)) <= hiddenBefore { continue }
+                hits.append(hit)
+                if hits.count == limit { break }
+            }
+        }
+        return hits
     }
 }
 
