@@ -141,4 +141,40 @@ final class TrscLocalSearchTimelineBackfillTests: XCTestCase {
         }
         XCTAssertEqual(pending, ["$encrypted"])
     }
+
+    func testRedactionInOtherRoomKeepsPendingForTargetRoom() async throws {
+        let service = TrscLocalSearchService(session: session, initiallyActive: true)
+        await service.prioritize(roomId: roomId)
+        let sharedId = "$shared-utd"
+        let encrypted = MXEvent(fromJSON: [
+            "event_id": sharedId,
+            "room_id": "!a:example.org",
+            "sender": "@other:example.org",
+            "origin_server_ts": 1_700_000_000_000,
+            "type": "m.room.encrypted",
+            "content": ["algorithm": "test"],
+        ])!
+        service.indexLive(event: encrypted)
+        let redaction = MXEvent(fromJSON: [
+            "event_id": "$red-other",
+            "room_id": "!b:example.org",
+            "sender": "@other:example.org",
+            "origin_server_ts": 1_700_000_001_000,
+            "type": "m.room.redaction",
+            "redacts": sharedId,
+            "content": [:],
+        ])!
+        service.indexLive(event: redaction)
+        _ = await service.search(
+            query: "anything", kind: .text, joinedRoomIds: [roomId], limit: 1, offset: 0
+        )
+        let pending: [String]? = store.database?.readValue { connection in
+            try? connection.query(
+                "SELECT event_id || '|' || room_id FROM trsc_search_pending",
+                bind: nil,
+                row: { $0.text(at: 0) }
+            ) as? [String]
+        }
+        XCTAssertEqual(pending, ["\(sharedId)|!a:example.org"])
+    }
 }

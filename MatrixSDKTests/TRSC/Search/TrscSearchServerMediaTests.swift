@@ -79,6 +79,26 @@ final class TrscSearchServerMediaTests: XCTestCase {
         XCTAssertEqual(file?.isAudioContent, true)
         XCTAssertEqual(file?.isVoiceAudio, false)
     }
+
+    func testUploadHitSkipsReplacementEvents() {
+        let edit = TrscSearchServerMedia.uploadHit(
+            from: event(msgType: kMXMessageTypeFile, content: [
+                "msgtype": kMXMessageTypeFile,
+                "body": "voice.ogg",
+                "filename": "voice.ogg",
+                "url": "mxc://server/file",
+                "m.new_content": [
+                    "msgtype": kMXMessageTypeFile,
+                    "body": "voice.ogg",
+                    "url": "mxc://server/file",
+                ],
+                "m.relates_to": ["rel_type": "m.replace", "event_id": "$orig"],
+                "info": ["mimetype": "audio/ogg"],
+            ]),
+            roomId: "!r:x", hiddenBefore: 0, nowMs: 1_900_000_000_000
+        )
+        XCTAssertNil(edit)
+    }
 }
 
 @MainActor

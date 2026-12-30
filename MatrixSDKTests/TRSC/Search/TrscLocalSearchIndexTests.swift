@@ -408,6 +408,98 @@ final class TrscLocalSearchIndexTests: XCTestCase {
         XCTAssertNil(TrscIndexableEvent(event: event))
     }
 
+    func testHistoryRowsHaveSeparateQuotaFromRoomLimit() async {
+        await index.setRowLimits(room: 2, total: 100)
+        await index.setHistoryLimits(room: 10, total: 100)
+        await index.index(event("e1", ts: 3, body: "текст один"))
+        await index.index(event("e2", ts: 2, body: "текст два"))
+        let added = await index.indexHistory(event("e3", ts: 1, body: "текст три"))
+        XCTAssertTrue(added)
+        let page = await search("текст", limit: 10)
+        XCTAssertEqual(Set(page.hits.map(\.eventId)), ["e1", "e2", "e3"])
+    }
+
+    func testHistoryLimitSignalsCapacityWithoutEvicting() async {
+        await index.setHistoryLimits(room: 1, total: 10)
+        let first = await index.indexHistory(event("h1", ts: 2, body: "первое"))
+        XCTAssertTrue(first)
+        let result = await index.indexResult(event("h2", ts: 1, body: "второе"), history: true)
+        XCTAssertFalse(result.indexed)
+        XCTAssertTrue(result.limitReached)
+        let page = await search("первое")
+        XCTAssertEqual(page.hits.map(\.eventId), ["h1"])
+    }
+
+    func testTotalLimitSignalsCapacityForOlderRow() async {
+        await index.setRowLimits(room: 10, total: 2)
+        await index.index(event("e1", ts: 2, body: "текст два"))
+        await index.index(event("e2", ts: 3, body: "текст три"))
+        let result = await index.indexResult(event("e3", ts: 1, body: "текст один"))
+        XCTAssertFalse(result.indexed)
+        XCTAssertTrue(result.limitReached)
+    }
+
+    func testAuthorEditSurvivesForeignEditBeforeOriginal() async {
+        let author = event(
+            "e-author", ts: 10, body: "авторский текст", replaces: "e1", sender: "@a:x"
+        )
+        let foreign = event(
+            "e-foreign", ts: 20, body: "чужой текст", replaces: "e1", sender: "@b:x"
+        )
+        let original = event("e1", ts: 5, body: "исходный текст", sender: "@a:x")
+        let authorAdded = await index.index(author)
+        let foreignAdded = await index.index(foreign)
+        let originalAdded = await index.index(original)
+        XCTAssertFalse(authorAdded)
+        XCTAssertFalse(foreignAdded)
+        XCTAssertTrue(originalAdded)
+        let page = await search("авторский")
+        XCTAssertEqual(page.hits.map(\.eventId), ["e1"])
+        let foreignPage = await search("чужой")
+        XCTAssertTrue(foreignPage.hits.isEmpty)
+    }
+
+    func testRemovingEditWithoutRoomUsesOriginalRoom() async {
+        await index.index(event("e1", ts: 1, body: "исходный текст"))
+        let edit = event("e2", ts: 2, body: "новый текст", replaces: "e1")
+        await index.index(edit)
+        await index.remove(eventId: "e2")
+        let restored = await search("исходный")
+        XCTAssertEqual(restored.hits.map(\.eventId), ["e1"])
+        let readded = await index.index(edit)
+        XCTAssertFalse(readded)
+    }
+
+    func testRemovingSameEventIdInAnotherRoomKeepsDeferredEdit() async {
+        let edit = event("e-shared", room: "!r1", ts: 2, body: "новый текст", replaces: "e1")
+        let deferred = await index.index(edit)
+        XCTAssertFalse(deferred)
+        await index.remove(eventId: "e-shared", roomId: "!r2")
+        let original = event("e1", room: "!r1", ts: 1, body: "исходный текст")
+        let added = await index.index(original)
+        XCTAssertTrue(added)
+        let page = await search("новый", joined: ["!r1"])
+        XCTAssertEqual(page.hits.map(\.eventId), ["e1"])
+    }
+
+    func testRemovingEditRestoresOriginalAttachmentMetadata() async {
+        await index.index(event("e1", ts: 1, type: kMXMessageTypeFile, body: "doc.pdf"))
+        let edit = TrscIndexableEvent(
+            eventId: "e2", roomId: "!r1", originServerTs: 2, senderId: "@a:x",
+            msgType: kMXMessageTypeFile, body: "doc.pdf", mediaUrl: nil, fileName: "doc.pdf",
+            replacesEventId: "e1", byteSize: 123, attachmentUrl: "mxc://srv/new",
+            mimeType: "application/pdf"
+        )
+        await index.index(edit)
+        let edited = await index.rows(forEventIds: ["e1"]).first
+        XCTAssertEqual(edited?.attachmentUrl, "mxc://srv/new")
+        await index.remove(eventId: "e2", roomId: "!r1")
+        let restored = await index.rows(forEventIds: ["e1"]).first
+        XCTAssertNil(restored?.attachmentUrl)
+        XCTAssertNil(restored?.mimeType)
+        XCTAssertNil(restored?.byteSize)
+    }
+
     func testViewOnceMediaIsNotIndexed() {
         let event = MXEvent(fromJSON: [
             "type": "m.room.message",
