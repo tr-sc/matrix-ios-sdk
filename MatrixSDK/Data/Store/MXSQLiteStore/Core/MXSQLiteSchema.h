@@ -40,6 +40,10 @@ typedef BOOL (^MXSQLiteMigrationStep)(MXSQLiteConnection *connection, NSError **
 /// DDL текущей версии: таблицы и индексы, по одному запросу на элемент.
 @property (class, nonatomic, readonly) NSArray<NSString *> *statements;
 
+@property (class, nonatomic, readonly) NSArray<NSString *> *searchSchemaStatements;
+
+@property (class, nonatomic, readonly) NSDictionary<NSNumber *, id> *migrations;
+
 /// Таблицы с колонкой `rid` — их строки удаляются вместе с комнатой.
 @property (class, nonatomic, readonly) NSArray<NSString *> *roomScopedTables;
 

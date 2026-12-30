@@ -81,10 +81,12 @@ final class MXSQLiteSchemaTests: XCTestCase {
 
         let version = database.readValue { $0.scalarInt("PRAGMA user_version") }
         XCTAssertEqual(version, Int64(MXSQLiteSchema.currentVersion))
-        XCTAssertEqual(MXSQLiteSchema.currentVersion, 1)
+        XCTAssertEqual(MXSQLiteSchema.currentVersion, 2)
         XCTAssertEqual(tables(database), [
             "meta", "room", "event", "hole", "redaction_pending", "room_state", "room_account_data", "receipt",
-            "outgoing", "summary", "user", "filter", "reaction_count", "reaction_relation"
+            "outgoing", "summary", "user", "filter", "reaction_count", "reaction_relation",
+            "trsc_search", "trsc_search_history", "trsc_search_deleted", "trsc_search_meta",
+            "trsc_search_pending"
         ])
         for table in MXSQLiteSchema.roomScopedTables {
             XCTAssertTrue(tables(database).contains(table), table)
@@ -94,7 +96,7 @@ final class MXSQLiteSchemaTests: XCTestCase {
     func testSameVersionIsUpToDateAndKeepsData() throws {
         let database = try sandbox.openWithSchema()
         try seed(database)
-        XCTAssertEqual(try prepare(database, version: 1), .upToDate)
+        XCTAssertEqual(try prepare(database, version: 2), .upToDate)
         XCTAssertEqual(database.readValue { $0.scalarInt("SELECT count(*) FROM event") }, 1)
     }
 
@@ -119,9 +121,9 @@ final class MXSQLiteSchemaTests: XCTestCase {
         let database = try sandbox.openWithSchema()
         try seed(database)
 
-        XCTAssertEqual(try prepare(database, version: 2), .rebuilt)
+        XCTAssertEqual(try prepare(database, version: 3), .rebuilt)
 
-        XCTAssertEqual(database.readValue { $0.scalarInt("PRAGMA user_version") }, 2)
+        XCTAssertEqual(database.readValue { $0.scalarInt("PRAGMA user_version") }, 3)
         XCTAssertEqual(database.readValue { $0.scalarInt("SELECT count(*) FROM event") }, 0, "events are a cache")
         XCTAssertEqual(database.readValue { $0.scalarInt("SELECT count(*) FROM hole") }, 0)
         XCTAssertEqual(database.readValue { $0.scalarInt("SELECT count(*) FROM meta") }, 0, "the sync restarts from scratch")
@@ -147,8 +149,8 @@ final class MXSQLiteSchemaTests: XCTestCase {
         try seed(database)
         try database.writer { connection in try connection.execute("PRAGMA user_version = 5") }
 
-        XCTAssertEqual(try prepare(database, version: 1), .rebuilt)
-        XCTAssertEqual(database.readValue { $0.scalarInt("PRAGMA user_version") }, 1)
+        XCTAssertEqual(try prepare(database, version: 2), .rebuilt)
+        XCTAssertEqual(database.readValue { $0.scalarInt("PRAGMA user_version") }, 2)
         XCTAssertEqual(database.readValue { $0.scalarInt("SELECT count(*) FROM outgoing") }, 1)
     }
 
@@ -165,9 +167,9 @@ final class MXSQLiteSchemaTests: XCTestCase {
                 return false
             }
         }
-        XCTAssertEqual(try prepare(database, version: 2, migrations: [1: step]), .migrated)
+        XCTAssertEqual(try prepare(database, version: 3, migrations: [2: step]), .migrated)
         XCTAssertEqual(database.readValue { $0.scalarInt("SELECT count(*) FROM event") }, 1)
-        XCTAssertEqual(database.readValue { $0.scalarInt("PRAGMA user_version") }, 2)
+        XCTAssertEqual(database.readValue { $0.scalarInt("PRAGMA user_version") }, 3)
     }
 
     func testFailedMigrationRollsBackEverything() throws {
@@ -179,8 +181,8 @@ final class MXSQLiteSchemaTests: XCTestCase {
             errorPointer?.pointee = NSError(domain: "test", code: 1)
             return false
         }
-        XCTAssertThrowsError(try prepare(database, version: 2, migrations: [1: step]))
-        XCTAssertEqual(database.readValue { $0.scalarInt("PRAGMA user_version") }, 1)
+        XCTAssertThrowsError(try prepare(database, version: 3, migrations: [2: step]))
+        XCTAssertEqual(database.readValue { $0.scalarInt("PRAGMA user_version") }, 2)
         XCTAssertEqual(database.readValue { $0.scalarInt("SELECT count(*) FROM event") }, 1)
     }
 
@@ -188,12 +190,40 @@ final class MXSQLiteSchemaTests: XCTestCase {
         let material = try sandbox.material()
         let database = try sandbox.openWithSchema(material: material)
         try seed(database)
-        _ = try prepare(database, version: 2)
+        _ = try prepare(database, version: 3)
         database.close()
 
         let reopened = try sandbox.open(material: material)
-        XCTAssertEqual(try prepare(reopened, version: 2), .upToDate)
+        XCTAssertEqual(try prepare(reopened, version: 3), .upToDate)
         XCTAssertEqual(reopened.readValue { $0.scalarInt("SELECT count(*) FROM outgoing") }, 1)
         reopened.close()
     }
+    func testDefaultMigrationAddsSearchTablesToV1Database() throws {
+        let database = try sandbox.openWithSchema()
+        try database.writer { connection in
+            try connection.execute("DROP TABLE trsc_search")
+            try connection.execute("DROP TABLE trsc_search_history")
+            try connection.execute("DROP TABLE trsc_search_deleted")
+            try connection.execute("DROP TABLE trsc_search_meta")
+            try connection.execute("DROP TABLE trsc_search_pending")
+            try connection.execute("PRAGMA user_version = 1")
+        }
+
+        var outcome = MXSQLiteSchemaOutcome.upToDate
+        try database.writer { connection in
+            try MXSQLiteSchema.prepare(
+                connection,
+                targetVersion: 2,
+                statements: MXSQLiteSchema.statements,
+                migrations: MXSQLiteSchema.migrations,
+                outcome: &outcome
+            )
+        }
+        XCTAssertEqual(outcome, .migrated)
+        XCTAssertEqual(database.readValue { $0.scalarInt("PRAGMA user_version") }, 2)
+        XCTAssertTrue(tables(database).contains("trsc_search"))
+        XCTAssertTrue(tables(database).contains("trsc_search_meta"))
+        XCTAssertTrue(tables(database).contains("trsc_search_pending"))
+    }
+
 }
