@@ -233,7 +233,7 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
         lock.unlock()
         if shouldSchedule {
             queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                self?.flushLocked()
+                self?.flushLocked(fromTimer: true)
             }
         }
     }
@@ -242,11 +242,11 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
         queue.sync { self.flushLocked() }
     }
 
-    private func flushLocked() {
+    private func flushLocked(fromTimer: Bool = false) {
         lock.lock()
         let operations = pending
         pending.removeAll(keepingCapacity: false)
-        scheduled = false
+        if fromTimer { scheduled = false }
         lock.unlock()
         guard !operations.isEmpty else { return }
         let written = write { connection in
@@ -337,7 +337,7 @@ final class TrscLocalSearchPersistence: TrscLocalSearchPersisting {
         if shouldSchedule {
             let delay = min(5.0, 0.15 * pow(2.0, Double(attempt - 1)))
             queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                self?.flushLocked()
+                self?.flushLocked(fromTimer: true)
             }
         }
     }
