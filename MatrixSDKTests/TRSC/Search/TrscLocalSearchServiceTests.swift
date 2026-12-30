@@ -81,6 +81,18 @@ final class TrscLocalSearchServiceTests: XCTestCase {
         ])!
     }
 
+    private func edit(_ id: String, target: String, body: String) -> MXEvent {
+        MXEvent(fromJSON: [
+            "event_id": id, "room_id": "!thermal:test", "sender": "@sender:test",
+            "origin_server_ts": 2_000, "type": "m.room.message",
+            "content": [
+                "msgtype": "m.text",
+                "body": body,
+                "m.relates_to": ["rel_type": "m.replace", "event_id": target],
+            ],
+        ])!
+    }
+
     private func encrypted(_ id: String) -> MXEvent {
         MXEvent(fromJSON: [
             "event_id": id, "room_id": "!thermal:test", "sender": "@sender:test",
@@ -194,5 +206,26 @@ final class TrscLocalSearchServiceTests: XCTestCase {
         await service.remove(eventId: "event-1", roomId: "!thermal:test")
         let after = await hits()
         XCTAssertTrue(after.isEmpty)
+    }
+
+    func testEditBeforeOriginalIsAppliedInStoreBackfill() async {
+        session.testStore.enumerator.batches = [[
+            edit("event-edit", target: "event-1", body: "event edited"),
+            message("event-1"),
+        ]]
+        await service.prioritize(roomId: "!thermal:test")
+        let page = await service.search(
+            query: "edited", kind: .text, joinedRoomIds: ["!thermal:test"], limit: 20, offset: 0
+        )
+        XCTAssertEqual(page.hits.map(\.eventId), ["event-1"])
+    }
+
+    func testIngestBudgetIndexesBothRemainingEvents() async {
+        let firstBatch = (0..<1998).map { message("event-\($0)") }
+        let secondBatch = [message("event-1998"), message("event-1999")]
+        session.testStore.enumerator.batches = [firstBatch, secondBatch]
+        await service.prioritize(roomId: "!thermal:test")
+        let rows = await service.rows(forEventIds: ["event-1998", "event-1999"])
+        XCTAssertEqual(Set(rows.map(\.eventId)), ["event-1998", "event-1999"])
     }
 }

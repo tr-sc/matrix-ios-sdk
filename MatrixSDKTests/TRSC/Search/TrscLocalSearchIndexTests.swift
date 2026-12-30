@@ -29,10 +29,11 @@ final class TrscLocalSearchIndexTests: XCTestCase {
         type: String = kMXMessageTypeText,
         body: String,
         mediaUrl: String? = nil,
-        replaces: String? = nil
+        replaces: String? = nil,
+        sender: String = "@a:x"
     ) -> TrscIndexableEvent {
         TrscIndexableEvent(
-            eventId: id, roomId: room, originServerTs: ts, senderId: "@a:x",
+            eventId: id, roomId: room, originServerTs: ts, senderId: sender,
             msgType: type, body: body, mediaUrl: mediaUrl,
             fileName: TrscLocalSearchTypes.mediaMsgTypes.contains(type) ? body : nil,
             replacesEventId: replaces
@@ -219,7 +220,7 @@ final class TrscLocalSearchIndexTests: XCTestCase {
     }
 
     func testExpiredAndHiddenRowsAreNotReturned() async {
-        var expired = event("e1", ts: 1, body: "исчезающее")
+        var expired = event("e1", ts: 7, body: "исчезающее")
         expired.expiresAtMs = 10
         await index.index(expired)
         await index.index(event("e2", ts: 5, body: "скрытое"))
@@ -233,7 +234,9 @@ final class TrscLocalSearchIndexTests: XCTestCase {
         XCTAssertEqual(visible.hits.map(\.eventId), ["e3"])
         let purged = await index.purgeExpired(now: 10)
         XCTAssertEqual(purged, 1)
-        let readded = await index.index(expired)
+        var revived = event("e1", ts: 7, body: "исчезающее")
+        revived.expiresAtMs = nil
+        let readded = await index.index(revived)
         XCTAssertFalse(readded)
     }
 
@@ -279,6 +282,130 @@ final class TrscLocalSearchIndexTests: XCTestCase {
         event.setClearData(result)
         let indexable = TrscIndexableEvent(event: event)
         XCTAssertEqual(indexable?.body, "секретное слово")
+    }
+
+    func testHiddenOriginalDoesNotResurrectThroughEdit() async {
+        await index.setHiddenBefore(["!r1": 150])
+        let edit = event("e2", ts: 200, body: "скрытое сообщение", replaces: "e1")
+        let deferred = await index.index(edit)
+        XCTAssertFalse(deferred)
+        let hidden = await index.index(event("e1", ts: 100, body: "оригинал"))
+        XCTAssertFalse(hidden)
+        let page = await search("скрытое")
+        XCTAssertTrue(page.hits.isEmpty)
+    }
+
+    func testDeferredEditAppliesWhenOriginalArrives() async {
+        let expiry = Int64(Date().timeIntervalSince1970 * 1000) + 60_000
+        var original = event("e1", ts: 100, body: "старый текст")
+        original.expiresAtMs = expiry
+        let edit = event("e2", ts: 200, body: "новый текст", replaces: "e1")
+        let deferred = await index.index(edit)
+        XCTAssertFalse(deferred)
+        let added = await index.index(original)
+        XCTAssertTrue(added)
+        let page = await search("новый")
+        XCTAssertEqual(page.hits.map(\.eventId), ["e1"])
+        XCTAssertEqual(page.hits.first?.originServerTs, 100)
+        let old = await search("старый")
+        XCTAssertTrue(old.hits.isEmpty)
+        let purged = await index.purgeExpired(now: expiry + 1)
+        XCTAssertEqual(purged, 1)
+    }
+
+    func testEditOfExpiredOriginalIsRejected() async {
+        var original = event("e1", ts: 1, body: "истёкшее сообщение")
+        original.expiresAtMs = 1
+        await index.index(original)
+        let edit = event("e2", ts: 2, body: "новая правка", replaces: "e1")
+        let added = await index.index(edit)
+        XCTAssertFalse(added)
+        let page = await search("новая")
+        XCTAssertTrue(page.hits.isEmpty)
+    }
+
+    func testEditFromAnotherSenderIsRejected() async {
+        let original = event("e1", ts: 100, body: "исходный текст")
+        let foreign = event("e2", ts: 200, body: "чужой текст", replaces: "e1", sender: "@b:x")
+        let deferred = await index.index(foreign)
+        XCTAssertFalse(deferred)
+        let added = await index.index(original)
+        XCTAssertTrue(added)
+        let foreignPage = await search("чужой")
+        XCTAssertTrue(foreignPage.hits.isEmpty)
+        let immediateForeign = event(
+            "e3", ts: 300, body: "ещё чужой", replaces: "e1", sender: "@b:x"
+        )
+        let immediateAdded = await index.index(immediateForeign)
+        XCTAssertFalse(immediateAdded)
+        let page = await search("исходный")
+        XCTAssertEqual(page.hits.map(\.eventId), ["e1"])
+    }
+
+    func testEditOfUnindexedTypeIsNotApplied() async {
+        let original = TrscIndexableEvent(
+            eventId: "p1", roomId: "!r1", originServerTs: 100, senderId: "@a:x",
+            msgType: "m.location", body: "55.7, 37.6", mediaUrl: nil, fileName: nil,
+            replacesEventId: nil
+        )
+        let edit = event("e2", ts: 200, body: "правка", replaces: "p1")
+        let deferred = await index.index(edit)
+        XCTAssertFalse(deferred)
+        let added = await index.index(original)
+        XCTAssertFalse(added)
+        let page = await search("правка")
+        XCTAssertTrue(page.hits.isEmpty)
+    }
+
+    func testRemovalIsScopedToRoom() async {
+        await index.index(event("e1", room: "!r1", ts: 1, body: "чужое"))
+        await index.remove(eventId: "e1", roomId: "!r2")
+        let page = await search("чужое", joined: ["!r1"])
+        XCTAssertEqual(page.hits.map(\.eventId), ["e1"])
+        let otherRoom = await index.index(event("e1", room: "!r2", ts: 2, body: "другое"))
+        XCTAssertFalse(otherRoom)
+        let other = await search("другое", joined: ["!r2"])
+        XCTAssertTrue(other.hits.isEmpty)
+    }
+
+    func testRoomRowLimitEvictsOldest() async {
+        await index.setRowLimits(room: 2, total: 10)
+        await index.index(event("e1", ts: 1, body: "текст один"))
+        await index.index(event("e2", ts: 2, body: "текст два"))
+        await index.index(event("e3", ts: 3, body: "текст три"))
+        let page = await search("текст", limit: 10)
+        XCTAssertEqual(Set(page.hits.map(\.eventId)), ["e2", "e3"])
+    }
+
+    func testTotalRowLimitEvictsOldestAcrossRooms() async {
+        await index.setRowLimits(room: 10, total: 2)
+        await index.index(event("e1", room: "!r1", ts: 1, body: "текст один"))
+        await index.index(event("e2", room: "!r1", ts: 2, body: "текст два"))
+        await index.index(event("e3", room: "!r1", ts: 3, body: "текст три"))
+        let page = await search("текст", joined: ["!r1"], limit: 10)
+        XCTAssertEqual(Set(page.hits.map(\.eventId)), ["e2", "e3"])
+    }
+
+    func testViewOnceInOuterContentIsNotIndexed() {
+        let event = MXEvent(fromJSON: [
+            "type": "m.room.message",
+            "event_id": "$once-edit",
+            "room_id": "!r1",
+            "sender": "@a:x",
+            "origin_server_ts": 1_000,
+            "content": [
+                "msgtype": "m.image",
+                "body": "photo.jpg",
+                "tr.sc.view_once": true,
+                "m.new_content": [
+                    "msgtype": "m.image",
+                    "body": "photo.jpg",
+                    "url": "mxc://srv/photo",
+                ],
+                "m.relates_to": ["rel_type": "m.replace", "event_id": "$orig"],
+            ],
+        ])!
+        XCTAssertNil(TrscIndexableEvent(event: event))
     }
 
     func testViewOnceMediaIsNotIndexed() {

@@ -52,4 +52,71 @@ final class TrscSearchServerMediaTests: XCTestCase {
         XCTAssertEqual(audio?.durationMs, 5000)
         XCTAssertEqual(audio?.attachmentUrl, "mxc://server/audio")
     }
+
+    func testUploadHitRecognizesObjectVoiceMarkerAndAudioFile() {
+        let voice = TrscSearchServerMedia.uploadHit(
+            from: event(msgType: kMXMessageTypeAudio, content: [
+                "msgtype": kMXMessageTypeAudio,
+                "body": "voice.ogg",
+                "url": "mxc://server/audio",
+                "org.matrix.msc3245.voice": ["duration": 5000],
+                "info": ["duration": 5000, "mimetype": "audio/ogg"],
+            ]),
+            roomId: "!r:x", hiddenBefore: 0, nowMs: 1_900_000_000_000
+        )
+        XCTAssertEqual(voice?.isVoiceAudio, true)
+
+        let file = TrscSearchServerMedia.uploadHit(
+            from: event(msgType: kMXMessageTypeFile, content: [
+                "msgtype": kMXMessageTypeFile,
+                "body": "voice.ogg",
+                "filename": "voice.ogg",
+                "url": "mxc://server/file",
+                "info": ["mimetype": "audio/ogg"],
+            ]),
+            roomId: "!r:x", hiddenBefore: 0, nowMs: 1_900_000_000_000
+        )
+        XCTAssertEqual(file?.isAudioContent, true)
+        XCTAssertEqual(file?.isVoiceAudio, false)
+    }
+}
+
+@MainActor
+final class TrscUploadsServiceLocalTests: XCTestCase {
+    private func hit(_ id: String, ts: Int64, type: String) -> TrscLocalSearchHit {
+        TrscLocalSearchHit(
+            eventId: id,
+            roomId: "!r:x",
+            originServerTs: ts,
+            senderId: "@a:x",
+            msgType: type,
+            isMedia: TrscLocalSearchTypes.mediaMsgTypes.contains(type),
+            body: id,
+            mediaUrl: nil,
+            fileName: nil
+        )
+    }
+
+    func testLocalUploadsStopAtLimitAndSkipEmptyPages() async {
+        let first = hit("f1", ts: 200, type: kMXMessageTypeFile)
+        let second = hit("f2", ts: 100, type: kMXMessageTypeFile)
+        var calls = 0
+        let hits = await TrscUploadsService.collectLocalHits(limit: 1, hiddenBefore: 0) { _, offset in
+            calls += 1
+            if offset == 0 { return TrscLocalSearchPage(hits: [], scanned: 1) }
+            if offset == 1 { return TrscLocalSearchPage(hits: [first, second], scanned: 2) }
+            return .empty
+        }
+        XCTAssertEqual(hits.map(\.eventId), ["f1"])
+        XCTAssertEqual(calls, 2)
+    }
+
+    func testLocalUploadsApplyCallHiddenBoundary() async {
+        let hidden = hit("old", ts: 100, type: kMXMessageTypeFile)
+        let visible = hit("new", ts: 200, type: kMXMessageTypeFile)
+        let hits = await TrscUploadsService.collectLocalHits(limit: 1, hiddenBefore: 150) { _, offset in
+            offset == 0 ? TrscLocalSearchPage(hits: [hidden, visible], scanned: 2) : .empty
+        }
+        XCTAssertEqual(hits.map(\.eventId), ["new"])
+    }
 }

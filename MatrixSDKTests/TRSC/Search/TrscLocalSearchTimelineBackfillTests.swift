@@ -116,4 +116,29 @@ final class TrscLocalSearchTimelineBackfillTests: XCTestCase {
         )
         XCTAssertEqual(Set(all.hits.map(\.eventId)), ["$e10", "$e20", "$e30", "$e40"])
     }
+
+    func testLiveUndecryptableMessageIsQueuedForRetry() async throws {
+        let service = TrscLocalSearchService(session: session, initiallyActive: true)
+        await service.prioritize(roomId: roomId)
+        let encrypted = MXEvent(fromJSON: [
+            "event_id": "$encrypted",
+            "room_id": roomId,
+            "sender": "@other:example.org",
+            "origin_server_ts": 1_700_000_000_000,
+            "type": "m.room.encrypted",
+            "content": ["algorithm": "test"],
+        ])!
+        service.indexLive(event: encrypted)
+        _ = await service.search(
+            query: "anything", kind: .text, joinedRoomIds: [roomId], limit: 1, offset: 0
+        )
+        let pending: [String]? = store.database?.readValue { connection in
+            try? connection.query(
+                "SELECT event_id FROM trsc_search_pending",
+                bind: nil,
+                row: { $0.text(at: 0) }
+            ) as? [String]
+        }
+        XCTAssertEqual(pending, ["$encrypted"])
+    }
 }

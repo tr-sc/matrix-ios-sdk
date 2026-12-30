@@ -31,6 +31,19 @@ final class TrscLocalSearchPersistenceTests: XCTestCase {
         )
     }
 
+    private func restoredEngine(
+        _ persistence: TrscLocalSearchPersistence,
+        owner: String = "@me:x"
+    ) async -> TrscLocalSearchEngine {
+        let engine = TrscLocalSearchEngine(persistence: persistence)
+        let initial = persistence.load(formatVersion: TrscLocalSearchTypes.formatVersion, ownerUserId: owner)
+        await engine.restore(
+            ownerUserId: owner, rows: initial.rows, tombstones: initial.tombstones,
+            historyDepth: initial.historyDepth, historyTouched: initial.historyTouched
+        )
+        return engine
+    }
+
     func testRowsSurviveReopen() async throws {
         let persistence = TrscLocalSearchPersistence(database: database)
         let engine = TrscLocalSearchEngine(persistence: persistence)
@@ -104,7 +117,7 @@ final class TrscLocalSearchPersistenceTests: XCTestCase {
         let snapshot = TrscLocalSearchPersistence(database: database)
             .load(formatVersion: TrscLocalSearchTypes.formatVersion, ownerUserId: "@me:x")
         XCTAssertTrue(snapshot.rows.isEmpty)
-        XCTAssertTrue(snapshot.tombstones.contains("e1"))
+        XCTAssertTrue(snapshot.tombstones.contains(TrscRoomEventKey(roomId: "!r1", eventId: "e1")))
         XCTAssertEqual(snapshot.historyDepth["!r1"]?.token, "t1")
     }
 
@@ -179,5 +192,119 @@ final class TrscLocalSearchPersistenceTests: XCTestCase {
             roomId: nil, senderId: nil, hiddenBefore: [:], now: futureNow
         )
         XCTAssertTrue(other?.hits.isEmpty ?? false)
+    }
+
+    func testFTSDoesNotKeepReplacedOrDeletedTerms() async throws {
+        let persistence = TrscLocalSearchPersistence(database: database)
+        let engine = await restoredEngine(persistence)
+        await engine.index(event("a", body: "alpha", ts: 1))
+        await engine.index(TrscIndexableEvent(
+            eventId: "a-edit", roomId: "!r1", originServerTs: 2, senderId: "@a:x",
+            msgType: kMXMessageTypeText, body: "beta", mediaUrl: nil, fileName: nil,
+            replacesEventId: "a"
+        ))
+        await engine.remove(eventId: "a", roomId: "!r1", ownerUserId: "@me:x")
+        await engine.index(event("b", body: "gamma", ts: 3))
+        persistence.flush()
+
+        let alpha = persistence.search(
+            query: "alpha", kind: .text, joinedRoomIds: ["!r1"], limit: 20, offset: 0,
+            roomId: nil, senderId: nil, hiddenBefore: [:], now: futureNow
+        )
+        XCTAssertTrue(alpha?.hits.isEmpty ?? false)
+        let beta = persistence.search(
+            query: "beta", kind: .text, joinedRoomIds: ["!r1"], limit: 20, offset: 0,
+            roomId: nil, senderId: nil, hiddenBefore: [:], now: futureNow
+        )
+        XCTAssertTrue(beta?.hits.isEmpty ?? false)
+        let gamma = persistence.search(
+            query: "gamma", kind: .text, joinedRoomIds: ["!r1"], limit: 20, offset: 0,
+            roomId: nil, senderId: nil, hiddenBefore: [:], now: futureNow
+        )
+        XCTAssertEqual(gamma?.hits.map(\.eventId), ["b"])
+    }
+
+    func testFailedWriteReplaysBatchAndFallsBackToEngine() async throws {
+        let material = try sandbox.material()
+        var active: MXSQLiteDatabase? = database
+        let persistence = TrscLocalSearchPersistence(databaseProvider: { active })
+        let engine = await restoredEngine(persistence)
+        await engine.index(event("e1", body: "alpha"))
+        persistence.flush()
+
+        database.close()
+        let readOnly = try sandbox.open(material: material, readOnly: true)
+        active = readOnly
+
+        await engine.remove(eventId: "e1", roomId: "!r1", ownerUserId: "@me:x")
+        await engine.index(event("e2", body: "beta", ts: 2))
+        await engine.remove(eventId: "e2", roomId: "!r1", ownerUserId: "@me:x")
+        persistence.flush()
+
+        XCTAssertNil(persistence.search(
+            query: "alpha", kind: .text, joinedRoomIds: ["!r1"], limit: 20, offset: 0,
+            roomId: nil, senderId: nil, hiddenBefore: [:], now: futureNow
+        ))
+
+        readOnly.close()
+        database = try sandbox.openWithSchema(material: material)
+        active = database
+        persistence.flush()
+
+        let alpha = persistence.search(
+            query: "alpha", kind: .text, joinedRoomIds: ["!r1"], limit: 20, offset: 0,
+            roomId: nil, senderId: nil, hiddenBefore: [:], now: futureNow
+        )
+        let beta = persistence.search(
+            query: "beta", kind: .text, joinedRoomIds: ["!r1"], limit: 20, offset: 0,
+            roomId: nil, senderId: nil, hiddenBefore: [:], now: futureNow
+        )
+        XCTAssertTrue(alpha?.hits.isEmpty ?? false)
+        XCTAssertTrue(beta?.hits.isEmpty ?? false)
+        let tombstones = (database.read { connection -> Any? in
+            try? connection.query(
+                "SELECT event_id FROM trsc_search_deleted WHERE event_id = 'e2'",
+                bind: nil,
+                row: { $0.text(at: 0) }
+            )
+        }) as? [String] ?? []
+        XCTAssertEqual(tombstones, ["e2"])
+    }
+
+    func testRowLimitEvictionDeletesFromSQLite() async throws {
+        let persistence = TrscLocalSearchPersistence(database: database)
+        let engine = await restoredEngine(persistence)
+        await engine.setRowLimits(room: 2, total: 10)
+        await engine.index(event("e1", body: "текст один", ts: 1))
+        await engine.index(event("e2", body: "текст два", ts: 2))
+        await engine.index(event("e3", body: "текст три", ts: 3))
+        persistence.flush()
+
+        let page = persistence.search(
+            query: "текст", kind: .text, joinedRoomIds: ["!r1"], limit: 20, offset: 0,
+            roomId: nil, senderId: nil, hiddenBefore: [:], now: futureNow
+        )
+        XCTAssertEqual(Set(page?.hits.map(\.eventId) ?? []), ["e2", "e3"])
+        let count = database.readValue { $0.scalarInt("SELECT count(*) FROM trsc_search") }
+        XCTAssertEqual(count, 2)
+    }
+
+    func testTombstoneIsScopedToRoom() async throws {
+        let persistence = TrscLocalSearchPersistence(database: database)
+        let engine = await restoredEngine(persistence)
+        await engine.index(event("e1", body: "alpha"))
+        await engine.remove(eventId: "e1", roomId: "!other", ownerUserId: "@me:x")
+        persistence.flush()
+
+        let page = persistence.search(
+            query: "alpha", kind: .text, joinedRoomIds: ["!r1"], limit: 20, offset: 0,
+            roomId: nil, senderId: nil, hiddenBefore: [:], now: futureNow
+        )
+        XCTAssertEqual(page?.hits.map(\.eventId), ["e1"])
+        let snapshot = persistence.load(
+            formatVersion: TrscLocalSearchTypes.formatVersion, ownerUserId: "@me:x"
+        )
+        XCTAssertTrue(snapshot.tombstones.contains(TrscRoomEventKey(roomId: "!other", eventId: "e1")))
+        XCTAssertFalse(snapshot.tombstones.contains(TrscRoomEventKey(roomId: "!r1", eventId: "e1")))
     }
 }
