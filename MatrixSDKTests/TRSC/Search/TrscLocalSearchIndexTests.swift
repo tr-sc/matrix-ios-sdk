@@ -419,6 +419,32 @@ final class TrscLocalSearchIndexTests: XCTestCase {
         XCTAssertEqual(Set(page.hits.map(\.eventId)), ["e1", "e2", "e3"])
     }
 
+    func testRegularRowCountAndCursorIgnoreHistory() async {
+        await index.setRowLimits(room: 10, total: 100)
+        await index.setHistoryLimits(room: 10, total: 100)
+        await index.index(event("e1", ts: 10, body: "обычное"))
+        await index.indexHistory(event("h1", ts: 5, body: "история"))
+        let count = await index.regularRowCount(roomId: "!r1")
+        XCTAssertEqual(count, 1)
+        let cursor = await index.regularCursorEvents(roomId: "!r1")
+        XCTAssertEqual(cursor.oldest?.eventId, "e1")
+        XCTAssertEqual(cursor.newest?.eventId, "e1")
+    }
+
+    func testIndexHistoryDoesNotConvertExistingRegularRow() async {
+        await index.setHistoryLimits(room: 1, total: 10)
+        await index.index(event("e1", ts: 2, body: "обычное"))
+        let same = await index.indexHistory(event("e1", ts: 2, body: "обычное"))
+        XCTAssertFalse(same)
+        let history = await index.indexHistory(event("h1", ts: 1, body: "история"))
+        XCTAssertTrue(history)
+        let regularCount = await index.regularRowCount(roomId: "!r1")
+        XCTAssertEqual(regularCount, 1)
+        let rejected = await index.indexResult(event("h2", ts: 0, body: "ещё история"), history: true)
+        XCTAssertFalse(rejected.indexed)
+        XCTAssertTrue(rejected.limitReached)
+    }
+
     func testHistoryLimitSignalsCapacityWithoutEvicting() async {
         await index.setHistoryLimits(room: 1, total: 10)
         let first = await index.indexHistory(event("h1", ts: 2, body: "первое"))

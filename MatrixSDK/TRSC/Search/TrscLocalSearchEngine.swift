@@ -199,7 +199,7 @@ actor TrscLocalSearchEngine {
                 isAudioContent: event.isAudioContent,
                 attachmentUrl: event.attachmentUrl,
                 mimeType: event.mimeType,
-                isHistory: history
+                isHistory: existing?.isHistory ?? history
             )
         }
 
@@ -630,17 +630,20 @@ actor TrscLocalSearchEngine {
         return oldest
     }
 
-    func rowCount(roomId: String) -> Int {
-        eventIdsByRoom[roomId]?.count ?? 0
+    func regularRowCount(roomId: String) -> Int {
+        eventIdsByRoom[roomId]?.reduce(0) { count, eventId in
+            guard let row = rows[eventId], !row.isHistory else { return count }
+            return count + 1
+        } ?? 0
     }
 
-    func cursorEvents(roomId: String) -> (oldest: (eventId: String, originServerTs: Int64)?,
-                                           newest: (eventId: String, originServerTs: Int64)?) {
+    func regularCursorEvents(roomId: String) -> (oldest: (eventId: String, originServerTs: Int64)?,
+                                                 newest: (eventId: String, originServerTs: Int64)?) {
         guard let eventIds = eventIdsByRoom[roomId] else { return (nil, nil) }
         var oldest: (String, Int64)?
         var newest: (String, Int64)?
         for eventId in eventIds {
-            guard let row = rows[eventId] else { continue }
+            guard let row = rows[eventId], !row.isHistory else { continue }
             if oldest == nil || row.originServerTs < oldest!.1 { oldest = (eventId, row.originServerTs) }
             if newest == nil || row.originServerTs > newest!.1 { newest = (eventId, row.originServerTs) }
         }

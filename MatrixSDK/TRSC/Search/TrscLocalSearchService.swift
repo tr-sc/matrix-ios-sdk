@@ -398,7 +398,7 @@ public final class TrscLocalSearchService: NSObject {
         var indexed = 0
         var streak = 0
         var deferred: [String: TrscIndexableEvent] = [:]
-        var cursor = await engine.cursorEvents(roomId: roomId)
+        var cursor = await engine.regularCursorEvents(roomId: roomId)
 
         if cursor.newest == nil {
             guard await activityGate.waitUntilActive() else { return 0 }
@@ -412,7 +412,7 @@ public final class TrscLocalSearchService: NSObject {
                     undecryptableStreak: &streak, deferredEdits: &deferred
                 )
             }
-            cursor = await engine.cursorEvents(roomId: roomId)
+            cursor = await engine.regularCursorEvents(roomId: roomId)
         } else if let newest = cursor.newest,
                   let newestOrder = order(of: newest.eventId, roomId: roomId, timelineStore: timelineStore) {
             var after = newestOrder
@@ -437,7 +437,7 @@ public final class TrscLocalSearchService: NSObject {
             }
         }
 
-        var count = await engine.rowCount(roomId: roomId)
+        var count = await engine.regularRowCount(roomId: roomId)
         if count < budget, let oldest = cursor.oldest,
            let oldestOrder = order(of: oldest.eventId, roomId: roomId, timelineStore: timelineStore) {
             var before = oldestOrder
@@ -466,7 +466,7 @@ public final class TrscLocalSearchService: NSObject {
                     added: &indexed, undecryptableStreak: &streak, deferredEdits: &deferred
                 )
                 if result == .stopped || result == .capacityReached { break }
-                count = await engine.rowCount(roomId: roomId)
+                count = await engine.regularRowCount(roomId: roomId)
                 guard let firstEvent = page.events.first,
                       let firstOrder = order(of: firstEvent.eventId, roomId: roomId, timelineStore: timelineStore),
                       firstOrder < before else { break }
@@ -486,7 +486,7 @@ public final class TrscLocalSearchService: NSObject {
         generation startGeneration: Int
     ) async -> Int {
         let enumerator = store.messagesEnumerator(forRoom: roomId)
-        let initial = await engine.rowCount(roomId: roomId) == 0
+        let initial = await engine.regularRowCount(roomId: roomId) == 0
         var indexed = 0
         var streak = 0
         var deferred: [String: TrscIndexableEvent] = [:]
