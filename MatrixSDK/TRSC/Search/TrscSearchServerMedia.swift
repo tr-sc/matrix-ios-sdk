@@ -90,13 +90,81 @@ public enum TrscSearchServerMedia {
               (200 ..< 300).contains(http.statusCode),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let chunk = object["chunk"] as? [[String: Any]] else { return nil }
-        var hits: [TrscLocalSearchHit] = []
-        for event in chunk {
-            guard let hit = parse(event) else { continue }
-            hits.append(hit)
-        }
+        let hits = parseEvents(chunk, parse: parse)
         let next = (object["end"] as? String)?.trscSearchNonEmpty
         return TrscSearchServerMediaPage(hits: hits, next: next)
+    }
+
+    static func parseEvents(
+        _ events: [[String: Any]],
+        parse: ([String: Any]) -> TrscLocalSearchHit?
+    ) -> [TrscLocalSearchHit] {
+        var hits: [TrscLocalSearchHit] = []
+        var hitIndexByEventId: [String: Int] = [:]
+        var rawByEventId: [String: [String: Any]] = [:]
+        var replacements: [(event: [String: Any], targetId: String, ts: Int64)] = []
+
+        for event in events {
+            guard let content = event["content"] as? [String: Any] else { continue }
+            if isReplacement(content: content) {
+                if let targetId = replacementTarget(from: content) {
+                    let ts = (event["origin_server_ts"] as? NSNumber)?.int64Value ?? 0
+                    replacements.append((event, targetId, ts))
+                }
+                continue
+            }
+            guard let eventId = (event["event_id"] as? String)?.trscSearchNonEmpty else { continue }
+            rawByEventId[eventId] = event
+            if let hit = parse(event) {
+                hitIndexByEventId[eventId] = hits.count
+                hits.append(hit)
+            }
+        }
+
+        var latestByTarget: [String: (event: [String: Any], ts: Int64)] = [:]
+        for replacement in replacements {
+            if let current = latestByTarget[replacement.targetId], current.ts >= replacement.ts { continue }
+            latestByTarget[replacement.targetId] = (replacement.event, replacement.ts)
+        }
+
+        var removed = Set<Int>()
+        for (targetId, replacement) in latestByTarget {
+            guard let index = hitIndexByEventId[targetId],
+                  let original = rawByEventId[targetId],
+                  (replacement.event["sender"] as? String)?.trscSearchNonEmpty
+                    == (original["sender"] as? String)?.trscSearchNonEmpty,
+                  let content = effectiveReplacementContent(from: replacement.event) else { continue }
+            var synthetic = original
+            synthetic["content"] = content
+            if let updated = parse(synthetic) {
+                hits[index] = updated
+            } else {
+                removed.insert(index)
+            }
+        }
+        guard !removed.isEmpty else { return hits }
+        return hits.enumerated().compactMap { removed.contains($0.offset) ? nil : $0.element }
+    }
+
+    private static func isReplacement(content: [String: Any]) -> Bool {
+        if content["m.new_content"] != nil { return true }
+        return (content["m.relates_to"] as? [String: Any])?["rel_type"] as? String == MXEventRelationTypeReplace
+    }
+
+    private static func replacementTarget(from content: [String: Any]) -> String? {
+        guard let relates = content["m.relates_to"] as? [String: Any],
+              relates["rel_type"] as? String == MXEventRelationTypeReplace,
+              let target = (relates["event_id"] as? String)?.trscSearchNonEmpty else { return nil }
+        return target
+    }
+
+    private static func effectiveReplacementContent(from event: [String: Any]) -> [String: Any]? {
+        guard let content = event["content"] as? [String: Any] else { return nil }
+        let effective = (content["m.new_content"] as? [String: Any]) ?? content
+        var cleaned = effective
+        cleaned.removeValue(forKey: "m.relates_to")
+        cleaned.removeValue(forKey: "m.new_content")
+        return cleaned
     }
 
     public static func hit(
@@ -124,10 +192,7 @@ public enum TrscSearchServerMedia {
               TrscLocalSearchTypes.attachmentMsgTypes.contains(msgType),
               !TrscSearchViewOnce.isMarked(content),
               !TrscSearchViewOnce.isMarked(content["m.new_content"] as? [String: Any]) else { return nil }
-        if (content["m.relates_to"] as? [String: Any])?["rel_type"] as? String == MXEventRelationTypeReplace {
-            return nil
-        }
-        if content["m.new_content"] != nil { return nil }
+        if isReplacement(content: content) { return nil }
         let ts = (event["origin_server_ts"] as? NSNumber)?.int64Value ?? 0
         if hiddenBefore > 0, UInt64(max(0, ts)) <= hiddenBefore { return nil }
         if let unsigned = event["unsigned"] as? [String: Any],

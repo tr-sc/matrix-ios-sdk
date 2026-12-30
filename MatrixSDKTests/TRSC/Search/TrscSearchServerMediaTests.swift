@@ -8,11 +8,16 @@ import XCTest
 @testable import MatrixSDK
 
 final class TrscSearchServerMediaTests: XCTestCase {
-    private func event(msgType: String, content: [String: Any]) -> [String: Any] {
+    private func event(
+        id: String = "$e1",
+        sender: String = "@a:x",
+        msgType: String,
+        content: [String: Any]
+    ) -> [String: Any] {
         [
             "type": "m.room.message",
-            "event_id": "$e1",
-            "sender": "@a:x",
+            "event_id": id,
+            "sender": sender,
             "origin_server_ts": 1_700_000_000_000,
             "content": content,
         ]
@@ -78,6 +83,67 @@ final class TrscSearchServerMediaTests: XCTestCase {
         )
         XCTAssertEqual(file?.isAudioContent, true)
         XCTAssertEqual(file?.isVoiceAudio, false)
+    }
+
+    func testParseEventsAppliesReplacementToVisibleOriginal() {
+        let original = event(id: "$orig", msgType: kMXMessageTypeFile, content: [
+            "msgtype": kMXMessageTypeFile,
+            "body": "old.pdf",
+            "filename": "old.pdf",
+            "url": "mxc://server/old",
+            "info": ["mimetype": "application/pdf"],
+        ])
+        let edit = event(id: "$edit", msgType: kMXMessageTypeFile, content: [
+            "msgtype": kMXMessageTypeFile,
+            "body": "new.pdf",
+            "filename": "new.pdf",
+            "url": "mxc://server/new",
+            "m.new_content": [
+                "msgtype": kMXMessageTypeFile,
+                "body": "new.pdf",
+                "filename": "new.pdf",
+                "url": "mxc://server/new",
+                "info": ["mimetype": "application/pdf"],
+            ],
+            "m.relates_to": ["rel_type": "m.replace", "event_id": "$orig"],
+            "info": ["mimetype": "application/pdf"],
+        ])
+        let hits = TrscSearchServerMedia.parseEvents([edit, original]) { event in
+            TrscSearchServerMedia.uploadHit(
+                from: event, roomId: "!r:x", hiddenBefore: 0, nowMs: 1_900_000_000_000
+            )
+        }
+        XCTAssertEqual(hits.map(\.eventId), ["$orig"])
+        XCTAssertEqual(hits.first?.fileName, "new.pdf")
+        XCTAssertEqual(hits.first?.attachmentUrl, "mxc://server/new")
+
+        let foreignEdit = event(id: "$foreign", sender: "@b:x", msgType: kMXMessageTypeFile, content: [
+            "msgtype": kMXMessageTypeFile,
+            "body": "foreign.pdf",
+            "filename": "foreign.pdf",
+            "url": "mxc://server/foreign",
+            "m.new_content": [
+                "msgtype": kMXMessageTypeFile,
+                "body": "foreign.pdf",
+                "filename": "foreign.pdf",
+                "url": "mxc://server/foreign",
+            ],
+            "m.relates_to": ["rel_type": "m.replace", "event_id": "$orig"],
+        ])
+        let foreignHits = TrscSearchServerMedia.parseEvents([foreignEdit, original]) { event in
+            TrscSearchServerMedia.uploadHit(
+                from: event, roomId: "!r:x", hiddenBefore: 0, nowMs: 1_900_000_000_000
+            )
+        }
+        XCTAssertEqual(foreignHits.first?.fileName, "old.pdf")
+
+        let hiddenHits = TrscSearchServerMedia.parseEvents([edit, original]) { event in
+            TrscSearchServerMedia.uploadHit(
+                from: event, roomId: "!r:x", hiddenBefore: 1_700_000_000_000,
+                nowMs: 1_900_000_000_000
+            )
+        }
+        XCTAssertTrue(hiddenHits.isEmpty)
     }
 
     func testUploadHitSkipsReplacementEvents() {
